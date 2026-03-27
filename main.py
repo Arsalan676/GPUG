@@ -233,6 +233,14 @@ async def _do_migrate(job: Job, db: AsyncSession) -> None:
         _filter_overloaded(_filter_by_task(online_providers, job.task_type)),
         job.excluded_providers or ""
     )
+
+    seller_results = await broadcast_for_seller_bids(candidates, job)
+    accepted_dicts = []
+    for p, eff_price in seller_results:
+        d = provider_to_dict(p)
+        d["price"] = eff_price
+        accepted_dicts.append(d)
+
     history   = await _get_job_history(job.task_type, db)
     bid_state = await run_bidding([provider_to_dict(p) for p in candidates], history)
     winner    = bid_state["winner"]
@@ -245,6 +253,7 @@ async def _do_migrate(job: Job, db: AsyncSession) -> None:
     if job.script:
         await _send_to_provider(job, winner["provider_id"], db)
 
+ 
 
 # ---------------------------------------------------------------------------
 # Automation 3 — Job queue auto-drain
@@ -272,11 +281,20 @@ async def queue_drain_loop():
                         _filter_overloaded(_filter_by_task(online_providers, job.task_type)),
                         job.excluded_providers or ""
                     )
+
+                    # ── SellerAgent bilateral auction ──────────────────────
+                    seller_results = await broadcast_for_seller_bids(candidates, job)
+                    # seller_results: list of (provider, effective_price)
+                    # Build provider dicts with effective (possibly counter) price
+                    accepted_dicts = []
+                    for p, eff_price in seller_results:
+                        d = provider_to_dict(p)
+                        d["price"] = eff_price  # use counter-price if offered
+                        accepted_dicts.append(d)
+
                     history   = await _get_job_history(job.task_type, db)
-                    bid_state = await run_bidding(
-                        [provider_to_dict(p) for p in candidates], history
-                    )
-                    winner = bid_state["winner"]
+                    bid_state = await run_bidding(accepted_dicts, history)
+                    winner    = bid_state["winner"]
 
                     job.current_provider_id = winner["provider_id"]
                     job.status = "running"
@@ -319,6 +337,54 @@ async def _send_to_provider(job: Job, provider_id: int, db: AsyncSession) -> Non
         except Exception as e:
             log.error("Job %s failed to send to Provider %s: %s", job.id, provider.name, e)
 
+async def broadcast_for_seller_bids(providers: list, job: Job) -> list:
+    """
+    Sends job details to each provider's /bid endpoint.
+    Each provider's SellerAgent evaluates and responds accept/reject.
+    Returns the subset of providers that accepted (with their effective price).
+    Falls back to all providers if none respond or none accept.
+    """
+    accepted = []
+
+    async def _ask_one(provider):
+        if not provider.ping_url:
+            # No agent running — orchestrator accepts on provider's behalf
+            accepted.append((provider, provider.price))
+            return
+
+        bid_url = provider.ping_url.replace("/health", "/bid")
+        try:
+            async with httpx.AsyncClient(timeout=5) as client:
+                resp = await client.post(bid_url, json={
+                    "job_id":        job.id,
+                    "task_type":     job.task_type or "General Compute",
+                    "script":        job.script or "",
+                    "offered_price": provider.price,
+                })
+            data = resp.json()
+            if data.get("accept"):
+                effective_price = data.get("counter_price") or provider.price
+                log.info(
+                    "SellerAgent Provider %s ACCEPTED Job %s at $%.2f — %s",
+                    provider.name, job.id, effective_price, data.get("reason", "")
+                )
+                accepted.append((provider, effective_price))
+            else:
+                log.info(
+                    "SellerAgent Provider %s REJECTED Job %s — %s",
+                    provider.name, job.id, data.get("reason", "")
+                )
+        except Exception:
+            # Provider agent unreachable — include anyway (seed providers have no agent)
+            accepted.append((provider, provider.price))
+
+    await asyncio.gather(*[_ask_one(p) for p in providers])
+
+    if not accepted:
+        log.warning("No providers accepted Job %s — falling back to all candidates", job.id)
+        return [(p, p.price) for p in providers]
+
+    return accepted
 
 # ---------------------------------------------------------------------------
 # App lifecycle

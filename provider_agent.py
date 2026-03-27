@@ -227,6 +227,44 @@ async def execute_script(req: ExecuteRequest):
             "stdout": "", "stderr": str(e),
         })
 
+class BidRequest(BaseModel):
+    job_id:        int
+    task_type:     str
+    script:        str
+    offered_price: float
+
+
+@app.post("/bid")
+async def evaluate_bid(req: BidRequest):
+    """
+    Orchestrator calls this before assigning a job.
+    SellerAgent evaluates the job from the provider's perspective.
+    """
+    from agents import evaluate_job_as_seller
+
+    provider_stats = {
+        "gpu_spec":        detect_gpu_spec(),
+        "cpu_usage":       psutil.cpu_percent(interval=0.5),
+        "memory_usage":    psutil.virtual_memory().percent,
+        "storage_usage":   psutil.disk_usage("/").percent,
+        "supported_tasks": SUPPORTED_TASKS,
+        "price":           PROVIDER_PRICE,
+        "credits":         0,  # local agent doesn't track credits
+    }
+
+    decision = evaluate_job_as_seller(
+        task_type=req.task_type or "General Compute",
+        script_preview=req.script or "",
+        offered_price=req.offered_price,
+        provider_stats=provider_stats,
+        job_history=[],  # provider agent has no history — orchestrator passes context
+    )
+
+    print(
+        f"[agent] SellerAgent Job {req.job_id} → "
+        f"{'ACCEPT' if decision['accept'] else 'REJECT'} — {decision['reason']}"
+    )
+    return decision
 
 @app.get("/health")
 async def health():

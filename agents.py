@@ -122,6 +122,77 @@ Respond with ONLY valid JSON:
             "recommendation":  "Retry on a different provider",
         }
 
+# ---------------------------------------------------------------------------
+# SellerAgent — runs on the provider side via /bid endpoint
+# Evaluates an incoming job and decides accept / reject / counter-price
+# ---------------------------------------------------------------------------
+
+def evaluate_job_as_seller(
+    task_type: str,
+    script_preview: str,
+    offered_price: float,
+    provider_stats: dict,
+    job_history: list,
+) -> dict:
+    """
+    SellerAgent evaluates an incoming job from the provider's perspective.
+
+    provider_stats keys: gpu_spec, cpu_usage, memory_usage, storage_usage,
+                         supported_tasks, price, credits
+    job_history:         last 5 outcomes for this task_type
+
+    Returns:
+        {
+          "accept":        bool,
+          "reason":        str,
+          "counter_price": float | None   # None = accept at offered_price
+        }
+    """
+    history_text = ""
+    if job_history:
+        history_text = f"""
+Recent job history for task type '{task_type}':
+{json.dumps(job_history, indent=2)}
+Use this to judge whether this type of job tends to run well.
+"""
+
+    prompt = f"""You are the SellerAgent for a GPU provider in a P2P compute marketplace.
+A buyer has submitted a job. Evaluate whether you should accept it.
+
+Provider hardware & current state:
+{json.dumps(provider_stats, indent=2)}
+
+Incoming job:
+- Task type: {task_type}
+- Offered price: ${offered_price}/hr
+- Script preview (first 500 chars):
+{script_preview[:500]}
+{history_text}
+
+Decision rules:
+- Reject if cpu_usage > 85 or memory_usage > 90 (overloaded)
+- Reject if task_type is not in supported_tasks
+- Reject if the script looks like it needs more VRAM than your GPU has
+- Accept if price >= your listed price
+- Counter-price (higher) if you are in high demand (cpu_usage > 60) but can still handle it
+- Accept at offered_price if utilization is low and job fits your hardware
+
+Respond with ONLY valid JSON:
+{{
+  "accept": <true|false>,
+  "reason": "<one sentence>",
+  "counter_price": <float or null>
+}}"""
+    try:
+        result = _call_llm(prompt)
+        # Validate
+        if not isinstance(result.get("accept"), bool):
+            result["accept"] = True
+        if result.get("counter_price") is not None:
+            result["counter_price"] = float(result["counter_price"])
+        return result
+    except Exception:
+        return {"accept": True, "reason": "Fallback accept", "counter_price": None}
 
 # ---------------------------------------------------------------------------
 # Agent nodes
