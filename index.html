@@ -1,0 +1,165 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ResourceX Orchestrator</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+</head>
+<body class="bg-white text-gray-900 font-mono text-sm">
+
+  <div class="max-w-5xl mx-auto px-6 py-10 space-y-10">
+
+    <!-- Header -->
+    <div class="flex items-center justify-between border-b pb-4">
+      <h1 class="text-xl font-bold tracking-tight">ResourceX Orchestrator</h1>
+      <span id="clock" class="text-gray-400 text-xs"></span>
+    </div>
+
+    <!-- Actions -->
+    <div class="flex gap-3">
+      <button onclick="createJob()"
+        class="px-4 py-2 border border-gray-900 hover:bg-gray-900 hover:text-white transition-colors text-xs font-semibold">
+        + Create Job
+      </button>
+      <span id="action-msg" class="text-xs text-gray-500 self-center"></span>
+    </div>
+
+    <!-- Jobs Table -->
+    <section>
+      <h2 class="text-xs font-semibold uppercase tracking-widest text-gray-400 mb-3">Jobs</h2>
+      <table class="w-full border-collapse">
+        <thead>
+          <tr class="border-b text-left text-xs text-gray-400">
+            <th class="pb-2 pr-6">ID</th>
+            <th class="pb-2 pr-6">Status</th>
+            <th class="pb-2 pr-6">Provider ID</th>
+            <th class="pb-2">Action</th>
+          </tr>
+        </thead>
+        <tbody id="jobs-body">
+          <tr><td colspan="4" class="py-4 text-gray-300">Loading…</td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <!-- Providers Table -->
+    <section>
+      <h2 class="text-xs font-semibold uppercase tracking-widest text-gray-400 mb-3">Providers</h2>
+      <table class="w-full border-collapse">
+        <thead>
+          <tr class="border-b text-left text-xs text-gray-400">
+            <th class="pb-2 pr-6">ID</th>
+            <th class="pb-2 pr-6">Name</th>
+            <th class="pb-2 pr-6">GPU</th>
+            <th class="pb-2 pr-6">$/hr</th>
+            <th class="pb-2 pr-6">Reliability</th>
+            <th class="pb-2">Status</th>
+          </tr>
+        </thead>
+        <tbody id="providers-body">
+          <tr><td colspan="6" class="py-4 text-gray-300">Loading…</td></tr>
+        </tbody>
+      </table>
+    </section>
+
+  </div>
+
+  <script>
+    // -----------------------------------------------------------------------
+    // Polling
+    // -----------------------------------------------------------------------
+    const POLL_MS = 4000;
+
+    function statusBadge(s) {
+      const map = {
+        online:    "text-green-600",
+        offline:   "text-red-500",
+        running:   "text-blue-600",
+        migrating: "text-yellow-500",
+        pending:   "text-gray-400",
+        failed:    "text-red-500",
+      };
+      return `<span class="${map[s] || 'text-gray-500'} font-semibold">${s}</span>`;
+    }
+
+    async function fetchProviders() {
+      const res = await fetch("/providers");
+      const providers = await res.json();
+      const tbody = document.getElementById("providers-body");
+      if (!providers.length) {
+        tbody.innerHTML = `<tr><td colspan="6" class="py-4 text-gray-300">No providers.</td></tr>`;
+        return;
+      }
+      tbody.innerHTML = providers.map(p => `
+        <tr class="border-b last:border-0">
+          <td class="py-2 pr-6 text-gray-400">${p.id}</td>
+          <td class="py-2 pr-6">${p.name}</td>
+          <td class="py-2 pr-6 text-gray-500">${p.gpu_spec}</td>
+          <td class="py-2 pr-6">$${p.price.toFixed(2)}</td>
+          <td class="py-2 pr-6">${(p.reliability_score * 100).toFixed(0)}%</td>
+          <td class="py-2">${statusBadge(p.status)}</td>
+        </tr>`).join("");
+    }
+
+    async function fetchJobs() {
+      const res = await fetch("/jobs");
+      const jobs = await res.json();
+      const tbody = document.getElementById("jobs-body");
+      if (!jobs.length) {
+        tbody.innerHTML = `<tr><td colspan="4" class="py-4 text-gray-300">No jobs yet.</td></tr>`;
+        return;
+      }
+      tbody.innerHTML = jobs.map(j => `
+        <tr class="border-b last:border-0">
+          <td class="py-2 pr-6 text-gray-400">${j.id}</td>
+          <td class="py-2 pr-6">${statusBadge(j.status)}</td>
+          <td class="py-2 pr-6">${j.current_provider_id ?? "—"}</td>
+          <td class="py-2">
+            ${j.status === "pending"
+              ? `<button onclick="triggerBid(${j.id})"
+                   class="text-xs border border-gray-400 px-2 py-1 hover:bg-gray-100">
+                   Run Bidding
+                 </button>`
+              : ""}
+          </td>
+        </tr>`).join("");
+    }
+
+    async function createJob() {
+      const msg = document.getElementById("action-msg");
+      msg.textContent = "Creating job…";
+      await fetch("/jobs", { method: "POST" });
+      msg.textContent = "Job created.";
+      await fetchJobs();
+      setTimeout(() => msg.textContent = "", 3000);
+    }
+
+    async function triggerBid(jobId) {
+      const msg = document.getElementById("action-msg");
+      msg.textContent = `Running bidding for job ${jobId}…`;
+      const res = await fetch(`/jobs/${jobId}/bid`, { method: "POST" });
+      const data = await res.json();
+      msg.textContent = res.ok
+        ? `Job ${jobId} → Provider ${data.assigned_provider_id}. ${data.arbiter_reason}`
+        : `Error: ${data.detail}`;
+      await fetchJobs();
+      setTimeout(() => msg.textContent = "", 6000);
+    }
+
+    function tick() {
+      document.getElementById("clock").textContent = new Date().toLocaleTimeString();
+    }
+
+    async function poll() {
+      await Promise.all([fetchProviders(), fetchJobs()]);
+    }
+
+    // Boot
+    tick();
+    setInterval(tick, 1000);
+    poll();
+    setInterval(poll, POLL_MS);
+  </script>
+</body>
+</html>
