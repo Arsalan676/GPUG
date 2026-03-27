@@ -5,6 +5,12 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>ResourceX Orchestrator</title>
   <script src="https://cdn.tailwindcss.com"></script>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <style>
+    #map { height: 380px; }
+    .leaflet-popup-content { font-family: monospace; font-size: 12px; }
+  </style>
 </head>
 <body class="bg-white text-gray-900 font-mono text-sm">
 
@@ -12,44 +18,115 @@
 
     <!-- Header -->
     <div class="flex items-center justify-between border-b pb-4">
-      <h1 class="text-xl font-bold tracking-tight">ResourceX Orchestrator</h1>
+      <div>
+        <h1 class="text-xl font-bold tracking-tight">ResourceX Orchestrator</h1>
+        <p class="text-xs text-gray-400 mt-0.5">Autonomous P2P Compute Marketplace</p>
+      </div>
       <span id="clock" class="text-gray-400 text-xs"></span>
     </div>
 
-    <!-- Actions -->
-    <div class="flex gap-3 items-center">
-      <select id="task-type"
-        class="border border-gray-300 text-xs px-3 py-2 bg-white focus:outline-none">
-        <option value="">Any task type</option>
-        <option value="AI Training">AI Training</option>
-        <option value="3D Rendering">3D Rendering</option>
-        <option value="Data Processing">Data Processing</option>
-      </select>
-      <button onclick="createJob()"
-        class="px-4 py-2 border border-gray-900 hover:bg-gray-900 hover:text-white transition-colors text-xs font-semibold">
-        + Create Job
-      </button>
-      <span class="text-xs text-gray-400">Jobs are auto-assigned within 5 seconds.</span>
-      <span id="action-msg" class="text-xs text-blue-600 ml-auto"></span>
-    </div>
+    <!-- Map + Provider Sidebar -->
+    <section>
+      <h2 class="text-xs font-semibold uppercase tracking-widest text-gray-400 mb-3">
+        Provider Network
+      </h2>
+      <div class="flex gap-4">
+        <div class="flex-1 border" id="map"></div>
+
+        <div id="provider-sidebar" class="w-72 border p-4 text-xs space-y-3 hidden">
+          <div class="flex items-center justify-between">
+            <span id="ps-name" class="font-bold text-base"></span>
+            <span id="ps-status" class="font-semibold"></span>
+          </div>
+          <div class="text-gray-500 space-y-1">
+            <div>GPU: <span id="ps-gpu" class="text-gray-900"></span></div>
+            <div>Price: <span id="ps-price" class="text-gray-900"></span>/hr</div>
+            <div>Reliability: <span id="ps-reliability" class="text-gray-900"></span></div>
+            <div>CPU: <span id="ps-cpu" class="text-gray-900"></span></div>
+            <div>Memory: <span id="ps-memory" class="text-gray-900"></span></div>
+            <div>Tasks: <span id="ps-tasks" class="text-gray-900"></span></div>
+          </div>
+          <div class="border-t pt-3 space-y-2">
+            <div class="text-gray-400 text-xs">Paste your Python script:</div>
+            <textarea id="script-input" rows="6"
+              class="w-full border text-xs p-2 font-mono focus:outline-none resize-none"
+              placeholder="import torch&#10;# your training code here..."></textarea>
+            <div id="detected-task" class="text-xs text-blue-500 hidden">
+              Detected: <span id="detected-task-value"></span>
+            </div>
+            <button onclick="submitJob()"
+              class="w-full py-2 border border-gray-900 hover:bg-gray-900 hover:text-white transition-colors text-xs font-semibold">
+              Rent This Device &amp; Run Script
+            </button>
+            <span id="submit-msg" class="text-xs text-blue-600 block"></span>
+          </div>
+        </div>
+      </div>
+      <div class="flex gap-4 mt-2 text-xs text-gray-400">
+        <span><span class="inline-block w-2 h-2 rounded-full bg-green-500 mr-1"></span>Online</span>
+        <span><span class="inline-block w-2 h-2 rounded-full bg-yellow-400 mr-1"></span>Degraded</span>
+        <span><span class="inline-block w-2 h-2 rounded-full bg-red-500 mr-1"></span>Offline</span>
+      </div>
+    </section>
 
     <!-- Jobs Table -->
     <section>
-      <h2 class="text-xs font-semibold uppercase tracking-widest text-gray-400 mb-3">Jobs</h2>
+      <h2 class="text-xs font-semibold uppercase tracking-widest text-gray-400 mb-3">
+        Jobs <span class="text-gray-400 font-normal normal-case">(click a row to see agent bids)</span>
+      </h2>
       <table class="w-full border-collapse">
         <thead>
           <tr class="border-b text-left text-xs text-gray-400">
             <th class="pb-2 pr-6">ID</th>
             <th class="pb-2 pr-6">Status</th>
             <th class="pb-2 pr-6">Task Type</th>
-            <th class="pb-2 pr-6">Provider ID</th>
-            <th class="pb-2">Action</th>
+            <th class="pb-2 pr-6">Provider</th>
+            <th class="pb-2">Result</th>
           </tr>
         </thead>
         <tbody id="jobs-body">
           <tr><td colspan="5" class="py-4 text-gray-300">Loading…</td></tr>
         </tbody>
       </table>
+
+      <!-- Phase 3 — Bid transparency panel -->
+      <div id="bid-panel" class="hidden mt-4 border p-4 text-xs space-y-3">
+        <div class="flex items-center justify-between">
+          <span class="font-semibold">Agent Bids — Job <span id="bid-job-id"></span></span>
+          <button onclick="document.getElementById('bid-panel').classList.add('hidden')"
+            class="text-gray-400 hover:text-gray-600">✕</button>
+        </div>
+        <div class="grid grid-cols-4 gap-3">
+          <!-- SpeedAgent -->
+          <div class="border p-3 space-y-1">
+            <div class="font-semibold text-blue-600">SpeedAgent</div>
+            <div class="text-gray-400">Picked Provider</div>
+            <div id="bid-speed-id" class="font-bold text-lg"></div>
+            <div id="bid-speed-reason" class="text-gray-500 leading-tight"></div>
+          </div>
+          <!-- CostAgent -->
+          <div class="border p-3 space-y-1">
+            <div class="font-semibold text-green-600">CostAgent</div>
+            <div class="text-gray-400">Picked Provider</div>
+            <div id="bid-cost-id" class="font-bold text-lg"></div>
+            <div id="bid-cost-reason" class="text-gray-500 leading-tight"></div>
+          </div>
+          <!-- ReliabilityAgent -->
+          <div class="border p-3 space-y-1">
+            <div class="font-semibold text-yellow-600">ReliabilityAgent</div>
+            <div class="text-gray-400">Picked Provider</div>
+            <div id="bid-rel-id" class="font-bold text-lg"></div>
+            <div id="bid-rel-reason" class="text-gray-500 leading-tight"></div>
+          </div>
+          <!-- Arbiter -->
+          <div class="border-2 border-gray-900 p-3 space-y-1">
+            <div class="font-semibold text-gray-900">Arbiter ✓</div>
+            <div class="text-gray-400">Final Decision</div>
+            <div id="bid-arbiter-id" class="font-bold text-lg"></div>
+            <div id="bid-arbiter-reason" class="text-gray-500 leading-tight"></div>
+          </div>
+        </div>
+      </div>
     </section>
 
     <!-- Providers Table -->
@@ -58,45 +135,54 @@
       <table class="w-full border-collapse">
         <thead>
           <tr class="border-b text-left text-xs text-gray-400">
-            <th class="pb-2 pr-6">ID</th>
-            <th class="pb-2 pr-6">Name</th>
-            <th class="pb-2 pr-6">GPU</th>
-            <th class="pb-2 pr-6">$/hr</th>
-            <th class="pb-2 pr-6">Tasks</th>
-            <th class="pb-2 pr-6">Reliability</th>
-            <th class="pb-2 pr-6">Failures</th>
+            <th class="pb-2 pr-4">ID</th>
+            <th class="pb-2 pr-4">Name</th>
+            <th class="pb-2 pr-4">GPU</th>
+            <th class="pb-2 pr-4">$/hr</th>
+            <th class="pb-2 pr-4">Tasks</th>
+            <th class="pb-2 pr-4">CPU</th>
+            <th class="pb-2 pr-4">MEM</th>
+            <th class="pb-2 pr-4">Reliability</th>
+            <th class="pb-2 pr-4">Credits</th>
             <th class="pb-2">Status</th>
           </tr>
         </thead>
         <tbody id="providers-body">
-          <tr><td colspan="8" class="py-4 text-gray-300">Loading…</td></tr>
+          <tr><td colspan="10" class="py-4 text-gray-300">Loading…</td></tr>
         </tbody>
       </table>
     </section>
 
     <!-- Automation Status -->
     <section class="border-t pt-6">
-      <h2 class="text-xs font-semibold uppercase tracking-widest text-gray-400 mb-3">Automation Status</h2>
-      <div class="grid grid-cols-4 gap-4 text-xs">
-        <div class="border p-4">
-          <div class="text-gray-400 mb-1">Health Check + Ping</div>
-          <div class="font-semibold text-green-600">Running — every 15s</div>
-          <div class="text-gray-400 mt-1">Real HTTP ping + reliability decay</div>
+      <h2 class="text-xs font-semibold uppercase tracking-widest text-gray-400 mb-3">
+        Automation Status
+      </h2>
+      <div class="grid grid-cols-5 gap-3 text-xs">
+        <div class="border p-3">
+          <div class="text-gray-400 mb-1">Health Check</div>
+          <div class="font-semibold text-green-600">Every 15s</div>
+          <div class="text-gray-400 mt-1">Ping + reliability decay</div>
         </div>
-        <div class="border p-4">
+        <div class="border p-3">
           <div class="text-gray-400 mb-1">Queue Drain</div>
-          <div class="font-semibold text-green-600">Running — every 5s</div>
-          <div class="text-gray-400 mt-1">Task-type aware auto-assign</div>
+          <div class="font-semibold text-green-600">Every 5s</div>
+          <div class="text-gray-400 mt-1">Auto-assigns pending jobs</div>
         </div>
-        <div class="border p-4">
+        <div class="border p-3">
           <div class="text-gray-400 mb-1">Auto-Migration</div>
           <div class="font-semibold text-green-600">Active</div>
-          <div class="text-gray-400 mt-1">Re-bids on provider failure</div>
+          <div class="text-gray-400 mt-1">Re-bids on failure</div>
         </div>
-        <div class="border p-4">
-          <div class="text-gray-400 mb-1">Self-Registration</div>
+        <div class="border p-3">
+          <div class="text-gray-400 mb-1">Task Detection</div>
           <div class="font-semibold text-green-600">Active</div>
-          <div class="text-gray-400 mt-1">POST /providers/register</div>
+          <div class="text-gray-400 mt-1">LLM reads script</div>
+        </div>
+        <div class="border p-3">
+          <div class="text-gray-400 mb-1">Context Arbiter</div>
+          <div class="font-semibold text-green-600">Active</div>
+          <div class="text-gray-400 mt-1">Learns from job history</div>
         </div>
       </div>
     </section>
@@ -105,105 +191,227 @@
 
   <script>
     const POLL_MS = 4000;
+    let map, markers = {}, selectedProviderId = null;
+
+    function initMap() {
+      map = L.map("map").setView([20.5937, 78.9629], 5);
+      L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
+        attribution: "&copy; OpenStreetMap contributors"
+      }).addTo(map);
+    }
+
+    function pinColor(p) {
+      if (p.status === "offline") return "#ef4444";
+      if (p.reliability_score < 0.7 || p.cpu_usage > 80) return "#facc15";
+      return "#22c55e";
+    }
+
+    function updateMapPins(providers) {
+      const seen = new Set();
+      providers.forEach(p => {
+        if (!p.latitude || !p.longitude) return;
+        seen.add(p.id);
+        const color = pinColor(p);
+        const icon  = L.divIcon({
+          className: "",
+          html: `<div style="width:14px;height:14px;border-radius:50%;
+                  background:${color};border:2px solid white;
+                  box-shadow:0 1px 4px rgba(0,0,0,.4)"></div>`,
+          iconSize: [14, 14], iconAnchor: [7, 7],
+        });
+        if (markers[p.id]) {
+          markers[p.id].setLatLng([p.latitude, p.longitude]);
+          markers[p.id].setIcon(icon);
+        } else {
+          const m = L.marker([p.latitude, p.longitude], { icon })
+            .addTo(map)
+            .on("click", () => openSidebar(p));
+          markers[p.id] = m;
+        }
+        markers[p.id].unbindTooltip();
+        markers[p.id].bindTooltip(
+          `<b>${p.name}</b><br>${p.gpu_spec}<br>$${p.price}/hr`,
+          { direction: "top", offset: [0, -8] }
+        );
+      });
+      Object.keys(markers).forEach(id => {
+        if (!seen.has(parseInt(id))) {
+          map.removeLayer(markers[id]);
+          delete markers[id];
+        }
+      });
+    }
+
+    function openSidebar(p) {
+      selectedProviderId = p.id;
+      document.getElementById("provider-sidebar").classList.remove("hidden");
+      document.getElementById("ps-name").textContent        = p.name;
+      document.getElementById("ps-gpu").textContent         = p.gpu_spec;
+      document.getElementById("ps-price").textContent       = `$${p.price.toFixed(2)}`;
+      document.getElementById("ps-reliability").textContent = `${Math.round(p.reliability_score * 100)}%`;
+      document.getElementById("ps-cpu").textContent         = `${p.cpu_usage ?? 0}%`;
+      document.getElementById("ps-memory").textContent      = `${p.memory_usage ?? 0}%`;
+      document.getElementById("ps-tasks").textContent       = p.supported_tasks || "—";
+      const statusEl = document.getElementById("ps-status");
+      statusEl.textContent = p.status;
+      statusEl.className   = p.status === "online"
+        ? "font-semibold text-green-600" : "font-semibold text-red-500";
+      document.getElementById("detected-task").classList.add("hidden");
+      document.getElementById("submit-msg").textContent = "";
+    }
+
+    let detectTimer;
+    document.addEventListener("DOMContentLoaded", () => {
+      document.getElementById("script-input").addEventListener("input", () => {
+        clearTimeout(detectTimer);
+        detectTimer = setTimeout(previewTaskType, 800);
+      });
+    });
+
+    function previewTaskType() {
+      const script = document.getElementById("script-input").value.trim();
+      if (!script) return;
+      let guessed = "General Compute";
+      if (/import\s+torch|import\s+tensorflow|import\s+keras/.test(script)) {
+        guessed = /\.fit\(|optimizer\.step\(|train_step/.test(script)
+          ? "AI Training" : "Model Inference";
+      } else if (/import\s+pandas|import\s+numpy|import\s+spark/.test(script)) {
+        guessed = "Data Processing";
+      }
+      document.getElementById("detected-task-value").textContent = guessed;
+      document.getElementById("detected-task").classList.remove("hidden");
+    }
+
+    async function submitJob() {
+      if (!selectedProviderId) return;
+      const script = document.getElementById("script-input").value.trim();
+      const msg    = document.getElementById("submit-msg");
+      msg.textContent = "Submitting job…";
+      const res  = await fetch("/jobs", {
+        method:  "POST",
+        headers: { "Content-Type": "application/json" },
+        body:    JSON.stringify({ script: script || null }),
+      });
+      const data = await res.json();
+      msg.textContent = res.ok
+        ? `Job #${data.id} created (${data.task_type ?? "detecting…"}) — assigning…`
+        : `Error: ${data.detail}`;
+      await fetchJobs();
+      setTimeout(() => msg.textContent = "", 6000);
+    }
+
+    // ---------------------------------------------------------------------------
+    // Phase 3 — Bid transparency
+    // ---------------------------------------------------------------------------
+
+    async function showBids(jobId) {
+      const res = await fetch(`/jobs/${jobId}/bids`);
+      if (!res.ok) return;
+      const data = await res.json();
+
+      document.getElementById("bid-job-id").textContent      = jobId;
+      document.getElementById("bid-speed-id").textContent    = `#${data.speed?.provider_id ?? "—"}`;
+      document.getElementById("bid-speed-reason").textContent = data.speed?.reason ?? "";
+      document.getElementById("bid-cost-id").textContent     = `#${data.cost?.provider_id ?? "—"}`;
+      document.getElementById("bid-cost-reason").textContent  = data.cost?.reason ?? "";
+      document.getElementById("bid-rel-id").textContent      = `#${data.reliability?.provider_id ?? "—"}`;
+      document.getElementById("bid-rel-reason").textContent   = data.reliability?.reason ?? "";
+      document.getElementById("bid-arbiter-id").textContent  = `#${data.arbiter?.provider_id ?? "—"}`;
+      document.getElementById("bid-arbiter-reason").textContent = data.arbiter?.reason ?? "";
+
+      document.getElementById("bid-panel").classList.remove("hidden");
+    }
+
+    // ---------------------------------------------------------------------------
+    // Tables
+    // ---------------------------------------------------------------------------
 
     function statusBadge(s) {
       const map = {
-        online:    "text-green-600",
-        offline:   "text-red-500",
-        running:   "text-blue-600",
-        migrating: "text-yellow-500",
-        pending:   "text-gray-400",
-        failed:    "text-red-500",
+        online: "text-green-600", offline: "text-red-500",
+        running: "text-blue-600", migrating: "text-yellow-500",
+        pending: "text-gray-400", failed: "text-red-500",
+        completed: "text-green-600",
       };
-      return `<span class="${map[s] || 'text-gray-500'} font-semibold">${s}</span>`;
+      return `<span class="${map[s] || "text-gray-500"} font-semibold">${s}</span>`;
     }
 
     function reliabilityBar(score) {
       const pct   = Math.round(score * 100);
       const color = pct > 80 ? "bg-green-500" : pct > 50 ? "bg-yellow-400" : "bg-red-400";
-      return `
-        <div class="flex items-center gap-2">
-          <div class="w-16 bg-gray-100 h-1.5">
-            <div class="${color} h-1.5" style="width:${pct}%"></div>
-          </div>
-          <span>${pct}%</span>
-        </div>`;
+      return `<div class="flex items-center gap-1">
+        <div class="w-14 bg-gray-100 h-1.5">
+          <div class="${color} h-1.5" style="width:${pct}%"></div>
+        </div>
+        <span>${pct}%</span>
+      </div>`;
     }
 
     function taskBadges(tasks) {
       if (!tasks) return '<span class="text-gray-300">—</span>';
       return tasks.split(",").map(t =>
-        `<span class="border border-gray-200 px-1.5 py-0.5 text-gray-500 mr-1">${t.trim()}</span>`
+        `<span class="border border-gray-200 px-1 py-0.5 text-gray-500 mr-1">${t.trim()}</span>`
       ).join("");
     }
 
+    function usageColor(pct) {
+      return pct > 85 ? "text-red-400" : pct > 60 ? "text-yellow-500" : "text-gray-600";
+    }
+
+    let allProviders = [];
+
     async function fetchProviders() {
-      const res = await fetch("/providers");
-      const providers = await res.json();
-      const tbody = document.getElementById("providers-body");
-      if (!providers.length) {
-        tbody.innerHTML = `<tr><td colspan="8" class="py-4 text-gray-300">No providers.</td></tr>`;
+      const res    = await fetch("/providers");
+      allProviders = await res.json();
+      const tbody  = document.getElementById("providers-body");
+      if (!allProviders.length) {
+        tbody.innerHTML = `<tr><td colspan="10" class="py-4 text-gray-300">No providers.</td></tr>`;
         return;
       }
-      tbody.innerHTML = providers.map(p => `
-        <tr class="border-b last:border-0">
-          <td class="py-2 pr-6 text-gray-400">${p.id}</td>
-          <td class="py-2 pr-6">${p.name}</td>
-          <td class="py-2 pr-6 text-gray-500">${p.gpu_spec}</td>
-          <td class="py-2 pr-6">$${p.price.toFixed(2)}</td>
-          <td class="py-2 pr-6">${taskBadges(p.supported_tasks)}</td>
-          <td class="py-2 pr-6">${reliabilityBar(p.reliability_score)}</td>
-          <td class="py-2 pr-6 ${p.consecutive_failures >= 2 ? 'text-red-400' : 'text-gray-400'}">${p.consecutive_failures}</td>
+      tbody.innerHTML = allProviders.map(p => `
+        <tr class="border-b last:border-0 cursor-pointer hover:bg-gray-50"
+            onclick='openSidebar(${JSON.stringify(p)})'>
+          <td class="py-2 pr-4 text-gray-400">${p.id}</td>
+          <td class="py-2 pr-4 font-medium">${p.name}</td>
+          <td class="py-2 pr-4 text-gray-500">${p.gpu_spec}</td>
+          <td class="py-2 pr-4">$${p.price.toFixed(2)}</td>
+          <td class="py-2 pr-4">${taskBadges(p.supported_tasks)}</td>
+          <td class="py-2 pr-4 ${usageColor(p.cpu_usage)}">${p.cpu_usage ?? 0}%</td>
+          <td class="py-2 pr-4 ${usageColor(p.memory_usage)}">${p.memory_usage ?? 0}%</td>
+          <td class="py-2 pr-4">${reliabilityBar(p.reliability_score)}</td>
+          <td class="py-2 pr-4 text-green-600">$${p.credits ?? 0}</td>
           <td class="py-2">${statusBadge(p.status)}</td>
         </tr>`).join("");
+      updateMapPins(allProviders);
+      if (selectedProviderId) {
+        const updated = allProviders.find(p => p.id === selectedProviderId);
+        if (updated) openSidebar(updated);
+      }
     }
 
     async function fetchJobs() {
-      const res = await fetch("/jobs");
-      const jobs = await res.json();
+      const res   = await fetch("/jobs");
+      const jobs  = await res.json();
       const tbody = document.getElementById("jobs-body");
       if (!jobs.length) {
         tbody.innerHTML = `<tr><td colspan="5" class="py-4 text-gray-300">No jobs yet.</td></tr>`;
         return;
       }
       tbody.innerHTML = jobs.map(j => `
-        <tr class="border-b last:border-0">
+        <tr class="border-b last:border-0 cursor-pointer hover:bg-gray-50"
+            onclick="showBids(${j.id})">
           <td class="py-2 pr-6 text-gray-400">${j.id}</td>
           <td class="py-2 pr-6">${statusBadge(j.status)}</td>
           <td class="py-2 pr-6 text-gray-500">${j.task_type ?? "—"}</td>
           <td class="py-2 pr-6">${j.current_provider_id ?? "—"}</td>
-          <td class="py-2">
-            ${j.status === "pending"
-              ? `<button onclick="triggerBid(${j.id})"
-                   class="text-xs border border-gray-400 px-2 py-1 hover:bg-gray-100">
-                   Run Bidding
-                 </button>`
-              : ""}
+          <td class="py-2 text-gray-500 max-w-xs truncate">
+            ${j.result
+              ? `<span class="text-green-600">${j.result.substring(0, 80)}</span>`
+              : j.error
+                ? `<span class="text-red-400">${j.error.substring(0, 80)}</span>`
+                : "—"}
           </td>
         </tr>`).join("");
-    }
-
-    async function createJob() {
-      const msg      = document.getElementById("action-msg");
-      const taskType = document.getElementById("task-type").value;
-      const url      = taskType ? `/jobs?task_type=${encodeURIComponent(taskType)}` : "/jobs";
-      msg.textContent = "Creating job…";
-      await fetch(url, { method: "POST" });
-      msg.textContent = `Job created${taskType ? ` (${taskType})` : ""} — auto-assign in progress.`;
-      await fetchJobs();
-      setTimeout(() => msg.textContent = "", 4000);
-    }
-
-    async function triggerBid(jobId) {
-      const msg = document.getElementById("action-msg");
-      msg.textContent = `Running bidding for job ${jobId}…`;
-      const res  = await fetch(`/jobs/${jobId}/bid`, { method: "POST" });
-      const data = await res.json();
-      msg.textContent = res.ok
-        ? `Job ${jobId} → Provider ${data.assigned_provider_id}. ${data.arbiter_reason}`
-        : `Error: ${data.detail}`;
-      await fetchJobs();
-      setTimeout(() => msg.textContent = "", 6000);
     }
 
     function tick() {
@@ -214,6 +422,7 @@
       await Promise.all([fetchProviders(), fetchJobs()]);
     }
 
+    initMap();
     tick();
     setInterval(tick, 1000);
     poll();

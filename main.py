@@ -12,112 +12,26 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 
 from database import get_db, init_db
-from models import Provider, Job
-from agents import run_bidding
+from models import Provider, Job, BiddingResult, JobHistory
+from agents import run_bidding, detect_task_type
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("resourcex")
 
-HEALTH_CHECK_INTERVAL = 15  # seconds
-PING_TIMEOUT          = 5   # seconds per provider ping
+HEALTH_CHECK_INTERVAL = 15
+PING_TIMEOUT          = 5
 FAILURE_DECAY         = 0.05
 FAILURE_RECOVER       = 0.02
-OFFLINE_THRESHOLD     = 3   # consecutive failures before going offline
+OFFLINE_THRESHOLD     = 3
+CPU_OVERLOAD          = 85.0
+MEMORY_OVERLOAD       = 90.0
 
-
-# ---------------------------------------------------------------------------
-# Background health-check + auto-migration loop
-# ---------------------------------------------------------------------------
-
-async def health_check_loop():
-    """
-    Periodically checks every provider. If a provider goes offline and a job
-    is currently assigned to it, auto-migrate that job to a new provider via
-    the multi-agent bidding graph.
-    """
-    from database import AsyncSessionLocal
-
-    while True:
-        await asyncio.sleep(HEALTH_CHECK_INTERVAL)
-        async with AsyncSessionLocal() as db:
-            try:
-                providers_result = await db.execute(select(Provider))
-                providers = providers_result.scalars().all()
-
-                for provider in providers:
-                    # Simulate a health ping: randomly degrade providers
-                    # In production, replace with an actual HTTP ping.
-                    import random
-                    if provider.status == "online" and random.random() < 0.05:
-                        provider.status = "offline"
-                        await db.commit()
-                        log.warning("Provider %s went OFFLINE", provider.name)
-
-                # Find jobs running on offline providers → auto-migrate
-                jobs_result = await db.execute(
-                    select(Job).where(Job.status == "running")
-                )
-                running_jobs = jobs_result.scalars().all()
-
-                for job in running_jobs:
-                    if job.current_provider_id is None:
-                        continue
-                    provider_result = await db.execute(
-                        select(Provider).where(Provider.id == job.current_provider_id)
-                    )
-                    current_provider = provider_result.scalar_one_or_none()
-                    if current_provider and current_provider.status == "offline":
-                        log.info(
-                            "AUTO-MIGRATION triggered for Job %s (provider %s offline)",
-                            job.id,
-                            current_provider.name,
-                        )
-                        job.status = "migrating"
-                        await db.commit()
-
-                        # Re-run bidding with online providers only
-                        online_result = await db.execute(
-                            select(Provider).where(Provider.status == "online")
-                        )
-                        online_providers = online_result.scalars().all()
-
-                        if not online_providers:
-                            job.status = "failed"
-                            await db.commit()
-                            log.error("No online providers available for Job %s", job.id)
-                            continue
-
-                        provider_dicts = [
-                            {
-                                "id": p.id,
-                                "name": p.name,
-                                "gpu_spec": p.gpu_spec,
-                                "price": p.price,
-                                "reliability_score": p.reliability_score,
-                            }
-                            for p in online_providers
-                        ]
-
-                        winner = await run_bidding(provider_dicts)
-                        job.current_provider_id = winner["provider_id"]
-                        job.status = "running"
-                        await db.commit()
-                        log.info(
-                            "Job %s migrated to Provider %s. Reason: %s",
-                            job.id,
-                            winner["provider_id"],
-                            winner.get("reason", ""),
-                        )
-
-            except Exception as exc:
-                log.exception("Health-check loop error: %s", exc)
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
 
 def haversine_km(lat1, lon1, lat2, lon2) -> float:
-    """Straight-line distance between two GPS coords in km."""
     R = 6371
     phi1, phi2 = math.radians(lat1), math.radians(lat2)
     dphi = math.radians(lat2 - lat1)
@@ -128,18 +42,114 @@ def haversine_km(lat1, lon1, lat2, lon2) -> float:
 
 def provider_to_dict(p: Provider, user_lat=None, user_lon=None) -> dict:
     d = {
-        "id":                   p.id,
-        "name":                 p.name,
-        "gpu_spec":             p.gpu_spec,
-        "price":                p.price,
-        "reliability_score":    round(p.reliability_score, 3),
-        "supported_tasks":      p.supported_tasks or "",
-        "latitude":             p.latitude,
-        "longitude":            p.longitude,
+        "id":                p.id,
+        "name":              p.name,
+        "gpu_spec":          p.gpu_spec,
+        "price":             p.price,
+        "reliability_score": round(p.reliability_score, 3),
+        "supported_tasks":   p.supported_tasks or "",
+        "latitude":          p.latitude,
+        "longitude":         p.longitude,
+        "cpu_usage":         p.cpu_usage or 0,
+        "memory_usage":      p.memory_usage or 0,
+        "storage_usage":     p.storage_usage or 0,
     }
     if user_lat and user_lon and p.latitude and p.longitude:
         d["distance_km"] = round(haversine_km(user_lat, user_lon, p.latitude, p.longitude), 1)
     return d
+
+
+def _filter_by_task(providers: list, task_type: Optional[str]) -> list:
+    if not task_type:
+        return providers
+    matched = [p for p in providers if task_type in (p.supported_tasks or "")]
+    return matched if matched else providers
+
+
+def _filter_overloaded(providers: list) -> list:
+    available = [
+        p for p in providers
+        if (p.cpu_usage or 0) < CPU_OVERLOAD
+        and (p.memory_usage or 0) < MEMORY_OVERLOAD
+    ]
+    return available if available else providers
+
+
+# ---------------------------------------------------------------------------
+# Phase 3 — fetch job history for context-aware Arbiter
+# ---------------------------------------------------------------------------
+
+async def _get_job_history(task_type: Optional[str], db: AsyncSession) -> list:
+    """
+    Fetches last 5 job outcomes for this task type.
+    Passed into the Arbiter so it makes history-aware decisions.
+    """
+    query = select(JobHistory).order_by(JobHistory.id.desc()).limit(5)
+    if task_type:
+        query = (
+            select(JobHistory)
+            .where(JobHistory.task_type == task_type)
+            .order_by(JobHistory.id.desc())
+            .limit(5)
+        )
+    result = await db.execute(query)
+    rows = result.scalars().all()
+    return [
+        {
+            "provider_id": r.provider_id,
+            "task_type":   r.task_type,
+            "outcome":     r.outcome,
+            "reason":      r.reason,
+        }
+        for r in rows
+    ]
+
+
+# ---------------------------------------------------------------------------
+# Phase 3 — save bidding result for transparency
+# ---------------------------------------------------------------------------
+
+async def _save_bidding_result(job_id: int, bid_state: dict, db: AsyncSession) -> None:
+    speed = bid_state.get("speed_bid") or {}
+    cost  = bid_state.get("cost_bid") or {}
+    rel   = bid_state.get("reliability_bid") or {}
+    win   = bid_state.get("winner") or {}
+
+    record = BiddingResult(
+        job_id           = job_id,
+        speed_agent_pick = speed.get("provider_id"),
+        speed_reason     = speed.get("reason"),
+        cost_agent_pick  = cost.get("provider_id"),
+        cost_reason      = cost.get("reason"),
+        reliability_pick = rel.get("provider_id"),
+        reliability_reason = rel.get("reason"),
+        arbiter_pick     = win.get("provider_id"),
+        arbiter_reason   = win.get("reason"),
+    )
+    db.add(record)
+    await db.commit()
+
+
+# ---------------------------------------------------------------------------
+# Phase 3 — save job outcome to history
+# ---------------------------------------------------------------------------
+
+async def _save_job_history(
+    job: Job, outcome: str, reason: str, db: AsyncSession
+) -> None:
+    if not job.current_provider_id:
+        return
+    record = JobHistory(
+        job_id      = job.id,
+        provider_id = job.current_provider_id,
+        task_type   = job.task_type,
+        outcome     = outcome,
+        reason      = reason,
+    )
+    db.add(record)
+    await db.commit()
+    log.info("Job history saved: Job %s → %s (%s)", job.id, outcome, reason)
+
 
 # ---------------------------------------------------------------------------
 # Automation 1 — Real async HTTP ping
@@ -149,7 +159,6 @@ async def ping_provider(provider: Provider) -> bool:
     if not provider.ping_url:
         import random
         return random.random() > 0.05
-
     try:
         async with httpx.AsyncClient(timeout=PING_TIMEOUT) as client:
             resp = await client.get(provider.ping_url)
@@ -173,9 +182,8 @@ def update_reliability(provider: Provider, alive: bool) -> None:
         provider.consecutive_failures += 1
         provider.reliability_score = max(0.0, provider.reliability_score - FAILURE_DECAY)
         if provider.consecutive_failures >= OFFLINE_THRESHOLD and provider.status == "online":
-            log.warning("Provider %s → OFFLINE (threshold reached)", provider.name)
+            log.warning("Provider %s → OFFLINE", provider.name)
             provider.status = "offline"
-
 
 
 # ---------------------------------------------------------------------------
@@ -190,9 +198,7 @@ async def health_check_loop():
         async with AsyncSessionLocal() as db:
             try:
                 result = await db.execute(select(Provider))
-                providers = result.scalars().all()
-
-                for provider in providers:
+                for provider in result.scalars().all():
                     alive = await ping_provider(provider)
                     update_reliability(provider, alive)
                 await db.commit()
@@ -201,10 +207,14 @@ async def health_check_loop():
                 for job in jobs_result.scalars().all():
                     if not job.current_provider_id:
                         continue
-                    pr = await db.execute(select(Provider).where(Provider.id == job.current_provider_id))
+                    pr = await db.execute(
+                        select(Provider).where(Provider.id == job.current_provider_id)
+                    )
                     current = pr.scalar_one_or_none()
                     if current and current.status == "offline":
                         log.info("AUTO-MIGRATION: Job %s provider %s offline", job.id, current.name)
+                        await _save_job_history(job, "migrated",
+                            f"Provider {current.name} went offline", db)
                         await _do_migrate(job, db)
 
             except Exception as exc:
@@ -221,28 +231,29 @@ async def _do_migrate(job: Job, db: AsyncSession) -> None:
     if not online_providers:
         job.status = "failed"
         await db.commit()
+        await _save_job_history(job, "failed", "No online providers available", db)
         log.error("No online providers — Job %s failed", job.id)
         return
 
-    candidates = _filter_by_task(online_providers, job.task_type)
-    winner = await run_bidding([provider_to_dict(p) for p in candidates])
+    candidates  = _filter_overloaded(_filter_by_task(online_providers, job.task_type))
+    history     = await _get_job_history(job.task_type, db)
+    bid_state   = await run_bidding([provider_to_dict(p) for p in candidates], history)
+    winner      = bid_state["winner"]
+
     job.current_provider_id = winner["provider_id"]
     job.status = "running"
     await db.commit()
-    log.info("Job %s migrated → Provider %s. %s", job.id, winner["provider_id"], winner.get("reason", ""))
+    await _save_bidding_result(job.id, bid_state, db)
+
+    if job.script:
+        await _send_to_provider(job, winner["provider_id"], db)
+
+    log.info("Job %s migrated → Provider %s", job.id, winner["provider_id"])
 
 
 # ---------------------------------------------------------------------------
-# Automation 3 — Job queue auto-drain (task-type aware)
+# Automation 3 — Job queue auto-drain
 # ---------------------------------------------------------------------------
-
-def _filter_by_task(providers: list, task_type: Optional[str]) -> list:
-    """Filter providers by task type. Falls back to all if none match."""
-    if not task_type:
-        return providers
-    matched = [p for p in providers if task_type in (p.supported_tasks or "")]
-    return matched if matched else providers  # graceful fallback
-
 
 async def queue_drain_loop():
     from database import AsyncSessionLocal
@@ -262,18 +273,56 @@ async def queue_drain_loop():
                     continue
 
                 for job in pending_jobs:
-                    candidates = _filter_by_task(online_providers, job.task_type)
-                    provider_dicts = [provider_to_dict(p) for p in candidates]
-                    log.info("Queue drain: bidding for Job %s (task: %s)", job.id, job.task_type)
-                    winner = await run_bidding(provider_dicts)
+                    candidates = _filter_overloaded(
+                        _filter_by_task(online_providers, job.task_type)
+                    )
+                    history   = await _get_job_history(job.task_type, db)
+                    bid_state = await run_bidding(
+                        [provider_to_dict(p) for p in candidates], history
+                    )
+                    winner = bid_state["winner"]
+
                     job.current_provider_id = winner["provider_id"]
                     job.status = "running"
                     await db.commit()
-                    log.info("Job %s auto-assigned → Provider %s. %s",
-                             job.id, winner["provider_id"], winner.get("reason", ""))
+                    await _save_bidding_result(job.id, bid_state, db)
+
+                    log.info("Job %s auto-assigned → Provider %s", job.id, winner["provider_id"])
+
+                    if job.script:
+                        await _send_to_provider(job, winner["provider_id"], db)
 
             except Exception as exc:
                 log.exception("Queue drain loop error: %s", exc)
+
+
+# ---------------------------------------------------------------------------
+# Send script to provider agent
+# ---------------------------------------------------------------------------
+
+async def _send_to_provider(job: Job, provider_id: int, db: AsyncSession) -> None:
+    from database import AsyncSessionLocal
+
+    async with AsyncSessionLocal() as fresh_db:
+        pr = await fresh_db.execute(select(Provider).where(Provider.id == provider_id))
+        provider = pr.scalar_one_or_none()
+
+        if not provider or not provider.ping_url:
+            log.warning("Job %s: provider has no ping_url, skipping execution", job.id)
+            return
+
+        execute_url = provider.ping_url.replace("/health", "/execute")
+        try:
+            async with httpx.AsyncClient(timeout=30) as client:
+                await client.post(execute_url, json={
+                    "job_id":  job.id,
+                    "script":  job.script,
+                    "timeout": 300,
+                })
+            log.info("Job %s script sent to Provider %s", job.id, provider.name)
+        except Exception as e:
+            log.error("Job %s failed to send to Provider %s: %s", job.id, provider.name, e)
+
 
 # ---------------------------------------------------------------------------
 # App lifecycle
@@ -305,11 +354,11 @@ async def _seed_providers():
                      latitude=21.2514, longitude=81.6296),
             Provider(name="BetaCompute", gpu_spec="H100 80GB",  price=3.80,
                      reliability_score=0.99, ping_url=None,
-                     supported_tasks="AI Training,3D Rendering",
+                     supported_tasks="AI Training,Data Processing",
                      latitude=17.3850, longitude=78.4867),
             Provider(name="GammaNode",   gpu_spec="RTX 4090",   price=1.20,
                      reliability_score=0.88, ping_url=None,
-                     supported_tasks="3D Rendering",
+                     supported_tasks="AI Training,Data Processing",
                      latitude=12.9716, longitude=77.5946),
             Provider(name="DeltaFarm",   gpu_spec="A10G 24GB",  price=0.90,
                      reliability_score=0.82, ping_url=None,
@@ -323,8 +372,9 @@ async def _seed_providers():
 
 app = FastAPI(title="ResourceX Orchestrator", lifespan=lifespan)
 
+
 # ---------------------------------------------------------------------------
-# Provider registration — the new endpoint
+# Provider registration
 # ---------------------------------------------------------------------------
 
 class ProviderRegisterSchema(BaseModel):
@@ -333,52 +383,123 @@ class ProviderRegisterSchema(BaseModel):
     price: float
     reliability_score: float = 0.80
     ping_url: Optional[str] = None
-    supported_tasks: Optional[str] = None   # comma-separated: "AI Training,3D Rendering"
+    supported_tasks: Optional[str] = None
     latitude: Optional[float] = None
     longitude: Optional[float] = None
 
 
 @app.post("/providers/register", status_code=201)
 async def register_provider(data: ProviderRegisterSchema, db: AsyncSession = Depends(get_db)):
-    """
-    Self-registration endpoint. Providers call this on startup.
-    If name already exists → updates the record and marks online.
-    If new → creates a fresh provider.
-    """
     result = await db.execute(select(Provider).where(Provider.name == data.name))
     existing = result.scalar_one_or_none()
 
     if existing:
-        existing.gpu_spec         = data.gpu_spec
-        existing.price            = data.price
-        existing.ping_url         = data.ping_url
-        existing.supported_tasks  = data.supported_tasks
-        existing.latitude         = data.latitude
-        existing.longitude        = data.longitude
-        existing.status           = "online"
+        existing.gpu_spec             = data.gpu_spec
+        existing.price                = data.price
+        existing.ping_url             = data.ping_url
+        existing.supported_tasks      = data.supported_tasks
+        existing.latitude             = data.latitude
+        existing.longitude            = data.longitude
+        existing.status               = "online"
         existing.consecutive_failures = 0
         await db.commit()
         await db.refresh(existing)
-        log.info("Provider %s re-registered (updated)", data.name)
         return {"id": existing.id, "action": "updated"}
 
     provider = Provider(
-        name=data.name,
-        gpu_spec=data.gpu_spec,
-        price=data.price,
-        reliability_score=data.reliability_score,
-        ping_url=data.ping_url,
-        supported_tasks=data.supported_tasks,
-        latitude=data.latitude,
-        longitude=data.longitude,
-        status="online",
-        consecutive_failures=0,
+        name=data.name, gpu_spec=data.gpu_spec, price=data.price,
+        reliability_score=data.reliability_score, ping_url=data.ping_url,
+        supported_tasks=data.supported_tasks, latitude=data.latitude,
+        longitude=data.longitude, status="online", consecutive_failures=0,
     )
     db.add(provider)
     await db.commit()
     await db.refresh(provider)
-    log.info("Provider %s registered (new)", data.name)
     return {"id": provider.id, "action": "registered"}
+
+
+# ---------------------------------------------------------------------------
+# Heartbeat
+# ---------------------------------------------------------------------------
+
+class HeartbeatSchema(BaseModel):
+    cpu_usage:     float
+    memory_usage:  float
+    storage_usage: float
+
+
+@app.post("/providers/{provider_id}/heartbeat")
+async def provider_heartbeat(
+    provider_id: int,
+    data: HeartbeatSchema,
+    db: AsyncSession = Depends(get_db),
+):
+    result = await db.execute(select(Provider).where(Provider.id == provider_id))
+    provider = result.scalar_one_or_none()
+    if not provider:
+        raise HTTPException(status_code=404, detail="Provider not found")
+
+    provider.cpu_usage     = data.cpu_usage
+    provider.memory_usage  = data.memory_usage
+    provider.storage_usage = data.storage_usage
+
+    if data.cpu_usage > CPU_OVERLOAD or data.memory_usage > MEMORY_OVERLOAD:
+        provider.reliability_score = max(0.0, provider.reliability_score - 0.02)
+        log.warning("Provider %s overloaded — reliability decayed", provider.name)
+
+    await db.commit()
+    return {"status": "ok"}
+
+
+# ---------------------------------------------------------------------------
+# Job result — Phase 4
+# ---------------------------------------------------------------------------
+
+class JobResultSchema(BaseModel):
+    job_id:       int
+    success:      bool
+    stdout:       Optional[str] = None
+    stderr:       Optional[str] = None
+    returncode:   Optional[int] = None
+    cpu_usage:    Optional[float] = None
+    memory_usage: Optional[float] = None
+
+
+@app.post("/jobs/{job_id}/result")
+async def receive_job_result(
+    job_id: int,
+    data: JobResultSchema,
+    db: AsyncSession = Depends(get_db),
+):
+    result = await db.execute(select(Job).where(Job.id == job_id))
+    job = result.scalar_one_or_none()
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+
+    job.result = data.stdout
+    job.error  = data.stderr
+
+    if data.success:
+        job.status = "completed"
+        if job.current_provider_id:
+            pr = await db.execute(select(Provider).where(Provider.id == job.current_provider_id))
+            provider = pr.scalar_one_or_none()
+            if provider:
+                provider.credits = (provider.credits or 0) + provider.price
+                provider.reliability_score = min(1.0, provider.reliability_score + FAILURE_RECOVER)
+        await _save_job_history(job, "success", "Execution completed successfully", db)
+    else:
+        job.status = "failed"
+        if job.current_provider_id:
+            pr = await db.execute(select(Provider).where(Provider.id == job.current_provider_id))
+            provider = pr.scalar_one_or_none()
+            if provider:
+                provider.reliability_score = max(0.0, provider.reliability_score - FAILURE_DECAY)
+        await _save_job_history(job, "failed", data.stderr or "Unknown error", db)
+
+    await db.commit()
+    return {"status": "ok", "job_status": job.status}
+
 
 # ---------------------------------------------------------------------------
 # Endpoints
@@ -392,34 +513,51 @@ async def health():
 @app.get("/providers")
 async def list_providers(
     task_type: Optional[str] = Query(None),
-    user_lat: Optional[float] = Query(None),
-    user_lon: Optional[float] = Query(None),
+    user_lat:  Optional[float] = Query(None),
+    user_lon:  Optional[float] = Query(None),
     db: AsyncSession = Depends(get_db),
 ):
     result = await db.execute(select(Provider))
     providers = result.scalars().all()
-
     if task_type:
         providers = [p for p in providers if task_type in (p.supported_tasks or "")]
-
     return [
-        {**provider_to_dict(p, user_lat, user_lon), "status": p.status,
-         "consecutive_failures": p.consecutive_failures}
+        {
+            **provider_to_dict(p, user_lat, user_lon),
+            "status":               p.status,
+            "consecutive_failures": p.consecutive_failures,
+            "credits":              round(p.credits or 0, 2),
+        }
         for p in providers
     ]
 
 
+class JobCreateSchema(BaseModel):
+    script:    Optional[str] = None
+    task_type: Optional[str] = None
+
+
 @app.post("/jobs")
-async def create_job(
-    task_type: Optional[str] = Query(None),
-    db: AsyncSession = Depends(get_db),
-):
-    job = Job(status="pending", task_type=task_type)
+async def create_job(data: JobCreateSchema = None, db: AsyncSession = Depends(get_db)):
+    if data is None:
+        data = JobCreateSchema()
+
+    task_type = data.task_type
+    if not task_type and data.script:
+        loop = asyncio.get_event_loop()
+        task_type = await loop.run_in_executor(None, detect_task_type, data.script)
+        log.info("Auto-detected task type: %s", task_type)
+
+    job = Job(status="pending", task_type=task_type, script=data.script)
     db.add(job)
     await db.commit()
     await db.refresh(job)
-    return {"id": job.id, "status": job.status,
-            "task_type": job.task_type, "current_provider_id": job.current_provider_id}
+    return {
+        "id":                  job.id,
+        "status":              job.status,
+        "task_type":           job.task_type,
+        "current_provider_id": job.current_provider_id,
+    }
 
 
 @app.post("/jobs/{job_id}/bid")
@@ -434,12 +572,19 @@ async def trigger_bidding(job_id: int, db: AsyncSession = Depends(get_db)):
     if not online_providers:
         raise HTTPException(status_code=503, detail="No online providers")
 
-    candidates = _filter_by_task(online_providers, job.task_type)
-    winner = await run_bidding([provider_to_dict(p) for p in candidates])
+    candidates = _filter_overloaded(_filter_by_task(online_providers, job.task_type))
+    history    = await _get_job_history(job.task_type, db)
+    bid_state  = await run_bidding([provider_to_dict(p) for p in candidates], history)
+    winner     = bid_state["winner"]
+
     job.current_provider_id = winner["provider_id"]
     job.status = "running"
     await db.commit()
     await db.refresh(job)
+    await _save_bidding_result(job.id, bid_state, db)
+
+    if job.script:
+        await _send_to_provider(job, winner["provider_id"], db)
 
     return {
         "job_id":               job.id,
@@ -447,6 +592,11 @@ async def trigger_bidding(job_id: int, db: AsyncSession = Depends(get_db)):
         "task_type":            job.task_type,
         "assigned_provider_id": job.current_provider_id,
         "arbiter_reason":       winner.get("reason", ""),
+        "bids": {
+            "speed":       bid_state.get("speed_bid"),
+            "cost":        bid_state.get("cost_bid"),
+            "reliability": bid_state.get("reliability_bid"),
+        }
     }
 
 
@@ -454,10 +604,41 @@ async def trigger_bidding(job_id: int, db: AsyncSession = Depends(get_db)):
 async def list_jobs(db: AsyncSession = Depends(get_db)):
     result = await db.execute(select(Job))
     return [
-        {"id": j.id, "status": j.status,
-         "task_type": j.task_type, "current_provider_id": j.current_provider_id}
+        {
+            "id":                  j.id,
+            "status":              j.status,
+            "task_type":           j.task_type,
+            "current_provider_id": j.current_provider_id,
+            "result":              j.result,
+            "error":               j.error,
+        }
         for j in result.scalars().all()
     ]
+
+
+@app.get("/jobs/{job_id}/bids")
+async def get_job_bids(job_id: int, db: AsyncSession = Depends(get_db)):
+    """
+    Returns all agent bids for a job.
+    Powers the bid transparency panel in the UI.
+    """
+    result = await db.execute(
+        select(BiddingResult)
+        .where(BiddingResult.job_id == job_id)
+        .order_by(BiddingResult.id.desc())
+        .limit(1)
+    )
+    bid = result.scalar_one_or_none()
+    if not bid:
+        raise HTTPException(status_code=404, detail="No bids found for this job")
+
+    return {
+        "job_id": job_id,
+        "speed":       {"provider_id": bid.speed_agent_pick, "reason": bid.speed_reason},
+        "cost":        {"provider_id": bid.cost_agent_pick,  "reason": bid.cost_reason},
+        "reliability": {"provider_id": bid.reliability_pick, "reason": bid.reliability_reason},
+        "arbiter":     {"provider_id": bid.arbiter_pick,     "reason": bid.arbiter_reason},
+    }
 
 
 @app.get("/", response_class=HTMLResponse)
