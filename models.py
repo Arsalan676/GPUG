@@ -1,6 +1,7 @@
 from sqlalchemy import Column, Integer, String, Float, ForeignKey
 from database import Base
 
+
 class Provider(Base):
     __tablename__ = "providers"
 
@@ -8,10 +9,14 @@ class Provider(Base):
     name                 = Column(String, nullable=False)
     gpu_spec             = Column(String, nullable=False)
     price                = Column(Float, nullable=False)
-    reliability_score    = Column(Float, nullable=False)   # 0.0 – 1.0, updated dynamically
+    reliability_score    = Column(Float, nullable=False)
     status               = Column(String, default="online")
-    ping_url             = Column(String, nullable=True)   # real HTTP endpoint, optional
-    consecutive_failures = Column(Integer, default=0)      # drives reliability decay
+    ping_url             = Column(String, nullable=True)
+    consecutive_failures = Column(Integer, default=0)
+    supported_tasks      = Column(String, nullable=True)   # comma-separated e.g. "AI Training,3D Rendering"
+    latitude             = Column(Float, nullable=True)
+    longitude            = Column(Float, nullable=True)
+
 
 class Job(Base):
     __tablename__ = "jobs"
@@ -19,3 +24,5 @@ class Job(Base):
     id                  = Column(Integer, primary_key=True, index=True)
     status              = Column(String, default="pending")
     current_provider_id = Column(Integer, ForeignKey("providers.id"), nullable=True)
+    task_type           = Column(String, nullable=True)    # e.g. "AI Training"
+
