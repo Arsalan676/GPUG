@@ -6,17 +6,18 @@ from langchain_groq import ChatGroq
 from langchain_core.messages import HumanMessage
 from langgraph.graph import StateGraph, END
 
+
 # ---------------------------------------------------------------------------
 # State
 # ---------------------------------------------------------------------------
 
 class BiddingState(TypedDict):
-    providers:        List[dict]
-    job_history:      List[dict]   # past outcomes fed to Arbiter
-    speed_bid:        Optional[dict]
-    cost_bid:         Optional[dict]
-    reliability_bid:  Optional[dict]
-    winner:           Optional[dict]
+    providers:       List[dict]
+    job_history:     List[dict]
+    speed_bid:       Optional[dict]
+    cost_bid:        Optional[dict]
+    reliability_bid: Optional[dict]
+    winner:          Optional[dict]
 
 
 # ---------------------------------------------------------------------------
@@ -74,6 +75,55 @@ Respond with ONLY valid JSON:
 
 
 # ---------------------------------------------------------------------------
+# Phase 4 — Failure diagnosis agent
+# LLM reads the error output and reasons about what went wrong.
+# Returns a diagnosis + recommended action so the orchestrator
+# can update provider flags and decide whether to retry.
+# ---------------------------------------------------------------------------
+
+DIAGNOSIS_ACTIONS = ["retry_different_provider", "retry_same_provider", "abort"]
+
+def diagnose_failure(error: str, provider_name: str, task_type: str) -> dict:
+    """
+    Analyzes an execution failure and returns:
+    - cause: what went wrong
+    - action: what the orchestrator should do next
+    - provider_fault: whether the provider caused the failure
+    """
+    prompt = f"""You are the DiagnosisAgent in a P2P GPU compute marketplace.
+A job has failed on a provider. Analyze the error and decide what to do next.
+
+Provider: {provider_name}
+Task type: {task_type}
+Error output:
+{error[:2000]}
+
+Classify the failure and recommend an action.
+
+Possible actions:
+- "retry_different_provider" — error is provider-side (out of memory, hardware fault, crash)
+- "retry_same_provider"      — error is likely transient (timeout, network blip)
+- "abort"                    — error is in the user's script (syntax error, import error)
+
+Respond with ONLY valid JSON:
+{{
+  "cause": "<one sentence describing what went wrong>",
+  "action": "<one of the three actions>",
+  "provider_fault": <true|false>,
+  "recommendation": "<one sentence on what should happen next>"
+}}"""
+    try:
+        return _call_llm(prompt)
+    except Exception:
+        return {
+            "cause":           "Unknown error",
+            "action":          "retry_different_provider",
+            "provider_fault":  True,
+            "recommendation":  "Retry on a different provider",
+        }
+
+
+# ---------------------------------------------------------------------------
 # Agent nodes
 # ---------------------------------------------------------------------------
 
@@ -120,19 +170,13 @@ Respond with ONLY valid JSON:
 
 
 def arbiter_node(state: BiddingState) -> BiddingState:
-    """
-    Phase 3 — Context-aware Arbiter.
-    Receives all 3 agent bids + past job history.
-    Uses history to personalize the decision over time.
-    """
     bids = {
         "speed":       state.get("speed_bid"),
         "cost":        state.get("cost_bid"),
         "reliability": state.get("reliability_bid"),
     }
-    history = state.get("job_history") or []
+    history      = state.get("job_history") or []
     history_text = ""
-
     if history:
         history_text = f"""
 Past job outcomes for this task type (use this to inform your decision):
@@ -141,7 +185,6 @@ Past job outcomes for this task type (use this to inform your decision):
 If a provider has recent failures, weight reliability higher.
 If a provider has a strong success record, factor that in positively.
 """
-
     prompt = f"""You are the Arbiter in a P2P compute marketplace.
 Three specialist agents have submitted bids. Pick the single best provider
 by weighing speed (30%), cost (40%), reliability (30%).
@@ -180,11 +223,6 @@ bidding_graph = build_bidding_graph()
 
 
 async def run_bidding(providers: List[dict], job_history: List[dict] = None) -> dict:
-    """
-    Runs the full bidding pipeline.
-    Returns the complete state so callers can store all agent bids,
-    not just the winner — enabling bid transparency in the UI.
-    """
     import asyncio
     initial: BiddingState = {
         "providers":       providers,
@@ -196,4 +234,4 @@ async def run_bidding(providers: List[dict], job_history: List[dict] = None) -> 
     }
     loop   = asyncio.get_event_loop()
     result = await loop.run_in_executor(None, bidding_graph.invoke, initial)
-    return result   # return full state, not just winner
+    return result

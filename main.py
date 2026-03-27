@@ -13,7 +13,7 @@ from sqlalchemy.future import select
 
 from database import get_db, init_db
 from models import Provider, Job, BiddingResult, JobHistory
-from agents import run_bidding, detect_task_type
+from agents import run_bidding, detect_task_type, diagnose_failure
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("resourcex")
@@ -25,6 +25,7 @@ FAILURE_RECOVER       = 0.02
 OFFLINE_THRESHOLD     = 3
 CPU_OVERLOAD          = 85.0
 MEMORY_OVERLOAD       = 90.0
+MAX_RETRIES           = 3
 
 
 # ---------------------------------------------------------------------------
@@ -75,15 +76,23 @@ def _filter_overloaded(providers: list) -> list:
     return available if available else providers
 
 
+def _filter_excluded(providers: list, excluded: str) -> list:
+    """
+    Phase 4 — strips providers that have already failed this job.
+    excluded is a comma-separated string of provider IDs e.g. "2,4"
+    """
+    if not excluded:
+        return providers
+    excluded_ids = {int(x) for x in excluded.split(",") if x.strip().isdigit()}
+    filtered = [p for p in providers if p.id not in excluded_ids]
+    return filtered if filtered else providers  # fallback if all excluded
+
+
 # ---------------------------------------------------------------------------
-# Phase 3 — fetch job history for context-aware Arbiter
+# Phase 3 helpers
 # ---------------------------------------------------------------------------
 
 async def _get_job_history(task_type: Optional[str], db: AsyncSession) -> list:
-    """
-    Fetches last 5 job outcomes for this task type.
-    Passed into the Arbiter so it makes history-aware decisions.
-    """
     query = select(JobHistory).order_by(JobHistory.id.desc()).limit(5)
     if task_type:
         query = (
@@ -93,7 +102,6 @@ async def _get_job_history(task_type: Optional[str], db: AsyncSession) -> list:
             .limit(5)
         )
     result = await db.execute(query)
-    rows = result.scalars().all()
     return [
         {
             "provider_id": r.provider_id,
@@ -101,13 +109,9 @@ async def _get_job_history(task_type: Optional[str], db: AsyncSession) -> list:
             "outcome":     r.outcome,
             "reason":      r.reason,
         }
-        for r in rows
+        for r in result.scalars().all()
     ]
 
-
-# ---------------------------------------------------------------------------
-# Phase 3 — save bidding result for transparency
-# ---------------------------------------------------------------------------
 
 async def _save_bidding_result(job_id: int, bid_state: dict, db: AsyncSession) -> None:
     speed = bid_state.get("speed_bid") or {}
@@ -115,40 +119,31 @@ async def _save_bidding_result(job_id: int, bid_state: dict, db: AsyncSession) -
     rel   = bid_state.get("reliability_bid") or {}
     win   = bid_state.get("winner") or {}
 
-    record = BiddingResult(
-        job_id           = job_id,
-        speed_agent_pick = speed.get("provider_id"),
-        speed_reason     = speed.get("reason"),
-        cost_agent_pick  = cost.get("provider_id"),
-        cost_reason      = cost.get("reason"),
-        reliability_pick = rel.get("provider_id"),
+    db.add(BiddingResult(
+        job_id             = job_id,
+        speed_agent_pick   = speed.get("provider_id"),
+        speed_reason       = speed.get("reason"),
+        cost_agent_pick    = cost.get("provider_id"),
+        cost_reason        = cost.get("reason"),
+        reliability_pick   = rel.get("provider_id"),
         reliability_reason = rel.get("reason"),
-        arbiter_pick     = win.get("provider_id"),
-        arbiter_reason   = win.get("reason"),
-    )
-    db.add(record)
+        arbiter_pick       = win.get("provider_id"),
+        arbiter_reason     = win.get("reason"),
+    ))
     await db.commit()
 
 
-# ---------------------------------------------------------------------------
-# Phase 3 — save job outcome to history
-# ---------------------------------------------------------------------------
-
-async def _save_job_history(
-    job: Job, outcome: str, reason: str, db: AsyncSession
-) -> None:
+async def _save_job_history(job: Job, outcome: str, reason: str, db: AsyncSession) -> None:
     if not job.current_provider_id:
         return
-    record = JobHistory(
+    db.add(JobHistory(
         job_id      = job.id,
         provider_id = job.current_provider_id,
         task_type   = job.task_type,
         outcome     = outcome,
         reason      = reason,
-    )
-    db.add(record)
+    ))
     await db.commit()
-    log.info("Job history saved: Job %s → %s (%s)", job.id, outcome, reason)
 
 
 # ---------------------------------------------------------------------------
@@ -232,13 +227,15 @@ async def _do_migrate(job: Job, db: AsyncSession) -> None:
         job.status = "failed"
         await db.commit()
         await _save_job_history(job, "failed", "No online providers available", db)
-        log.error("No online providers — Job %s failed", job.id)
         return
 
-    candidates  = _filter_overloaded(_filter_by_task(online_providers, job.task_type))
-    history     = await _get_job_history(job.task_type, db)
-    bid_state   = await run_bidding([provider_to_dict(p) for p in candidates], history)
-    winner      = bid_state["winner"]
+    candidates = _filter_excluded(
+        _filter_overloaded(_filter_by_task(online_providers, job.task_type)),
+        job.excluded_providers or ""
+    )
+    history   = await _get_job_history(job.task_type, db)
+    bid_state = await run_bidding([provider_to_dict(p) for p in candidates], history)
+    winner    = bid_state["winner"]
 
     job.current_provider_id = winner["provider_id"]
     job.status = "running"
@@ -247,8 +244,6 @@ async def _do_migrate(job: Job, db: AsyncSession) -> None:
 
     if job.script:
         await _send_to_provider(job, winner["provider_id"], db)
-
-    log.info("Job %s migrated → Provider %s", job.id, winner["provider_id"])
 
 
 # ---------------------------------------------------------------------------
@@ -273,8 +268,9 @@ async def queue_drain_loop():
                     continue
 
                 for job in pending_jobs:
-                    candidates = _filter_overloaded(
-                        _filter_by_task(online_providers, job.task_type)
+                    candidates = _filter_excluded(
+                        _filter_overloaded(_filter_by_task(online_providers, job.task_type)),
+                        job.excluded_providers or ""
                     )
                     history   = await _get_job_history(job.task_type, db)
                     bid_state = await run_bidding(
@@ -452,7 +448,7 @@ async def provider_heartbeat(
 
 
 # ---------------------------------------------------------------------------
-# Job result — Phase 4
+# Phase 4 — Job result with auto-retry + diagnosis
 # ---------------------------------------------------------------------------
 
 class JobResultSchema(BaseModel):
@@ -480,24 +476,105 @@ async def receive_job_result(
     job.error  = data.stderr
 
     if data.success:
+        # ── SUCCESS PATH ──────────────────────────────────────────────────
         job.status = "completed"
+
         if job.current_provider_id:
-            pr = await db.execute(select(Provider).where(Provider.id == job.current_provider_id))
+            pr = await db.execute(
+                select(Provider).where(Provider.id == job.current_provider_id)
+            )
             provider = pr.scalar_one_or_none()
             if provider:
                 provider.credits = (provider.credits or 0) + provider.price
-                provider.reliability_score = min(1.0, provider.reliability_score + FAILURE_RECOVER)
+                provider.reliability_score = min(
+                    1.0, provider.reliability_score + FAILURE_RECOVER
+                )
+                log.info("Provider %s credited $%.2f", provider.name, provider.price)
+
         await _save_job_history(job, "success", "Execution completed successfully", db)
+        await db.commit()
+
     else:
-        job.status = "failed"
-        if job.current_provider_id:
-            pr = await db.execute(select(Provider).where(Provider.id == job.current_provider_id))
+        # ── FAILURE PATH — Phase 4 auto-retry ────────────────────────────
+        failed_provider_id   = job.current_provider_id
+        failed_provider_name = "unknown"
+
+        if failed_provider_id:
+            pr = await db.execute(
+                select(Provider).where(Provider.id == failed_provider_id)
+            )
             provider = pr.scalar_one_or_none()
             if provider:
-                provider.reliability_score = max(0.0, provider.reliability_score - FAILURE_DECAY)
-        await _save_job_history(job, "failed", data.stderr or "Unknown error", db)
+                failed_provider_name = provider.name
+                provider.reliability_score = max(
+                    0.0, provider.reliability_score - FAILURE_DECAY
+                )
 
-    await db.commit()
+        # Run diagnosis agent
+        loop      = asyncio.get_event_loop()
+        diagnosis = await loop.run_in_executor(
+            None,
+            diagnose_failure,
+            data.stderr or "No error output",
+            failed_provider_name,
+            job.task_type or "General Compute",
+        )
+
+        job.diagnosis = (
+            f"{diagnosis.get('cause', '')} | "
+            f"Action: {diagnosis.get('action', '')} | "
+            f"{diagnosis.get('recommendation', '')}"
+        )
+
+        log.warning(
+            "Job %s failed on Provider %s. Diagnosis: %s | Action: %s",
+            job.id, failed_provider_name,
+            diagnosis.get("cause"), diagnosis.get("action"),
+        )
+
+        action = diagnosis.get("action", "retry_different_provider")
+
+        if action == "abort" or (job.retry_count or 0) >= MAX_RETRIES:
+            # Script error or max retries hit — permanent failure
+            job.status = "failed"
+            await _save_job_history(
+                job, "failed",
+                diagnosis.get("cause", "Execution failed"), db
+            )
+            log.error("Job %s permanently failed (action=%s retries=%s)",
+                      job.id, action, job.retry_count)
+
+        elif action == "retry_same_provider":
+            # Transient error — re-queue without excluding provider
+            job.status      = "pending"
+            job.retry_count = (job.retry_count or 0) + 1
+            await _save_job_history(
+                job, "retrying",
+                f"Transient error, retrying same provider: {diagnosis.get('cause')}", db
+            )
+            log.info("Job %s retrying same provider (attempt %s)", job.id, job.retry_count)
+
+        else:
+            # retry_different_provider — add failed provider to exclusion list
+            excluded = set()
+            if job.excluded_providers:
+                excluded = {x for x in job.excluded_providers.split(",") if x}
+            excluded.add(str(failed_provider_id))
+
+            job.excluded_providers = ",".join(excluded)
+            job.status             = "pending"
+            job.retry_count        = (job.retry_count or 0) + 1
+            await _save_job_history(
+                job, "retrying",
+                f"Provider fault, retrying on different provider: {diagnosis.get('cause')}", db
+            )
+            log.info(
+                "Job %s re-queued excluding Provider %s (attempt %s)",
+                job.id, failed_provider_id, job.retry_count
+            )
+
+        await db.commit()
+
     return {"status": "ok", "job_status": job.status}
 
 
@@ -572,10 +649,13 @@ async def trigger_bidding(job_id: int, db: AsyncSession = Depends(get_db)):
     if not online_providers:
         raise HTTPException(status_code=503, detail="No online providers")
 
-    candidates = _filter_overloaded(_filter_by_task(online_providers, job.task_type))
-    history    = await _get_job_history(job.task_type, db)
-    bid_state  = await run_bidding([provider_to_dict(p) for p in candidates], history)
-    winner     = bid_state["winner"]
+    candidates = _filter_excluded(
+        _filter_overloaded(_filter_by_task(online_providers, job.task_type)),
+        job.excluded_providers or ""
+    )
+    history   = await _get_job_history(job.task_type, db)
+    bid_state = await run_bidding([provider_to_dict(p) for p in candidates], history)
+    winner    = bid_state["winner"]
 
     job.current_provider_id = winner["provider_id"]
     job.status = "running"
@@ -611,6 +691,8 @@ async def list_jobs(db: AsyncSession = Depends(get_db)):
             "current_provider_id": j.current_provider_id,
             "result":              j.result,
             "error":               j.error,
+            "retry_count":         j.retry_count or 0,
+            "diagnosis":           j.diagnosis,
         }
         for j in result.scalars().all()
     ]
@@ -618,10 +700,6 @@ async def list_jobs(db: AsyncSession = Depends(get_db)):
 
 @app.get("/jobs/{job_id}/bids")
 async def get_job_bids(job_id: int, db: AsyncSession = Depends(get_db)):
-    """
-    Returns all agent bids for a job.
-    Powers the bid transparency panel in the UI.
-    """
     result = await db.execute(
         select(BiddingResult)
         .where(BiddingResult.job_id == job_id)
@@ -631,9 +709,8 @@ async def get_job_bids(job_id: int, db: AsyncSession = Depends(get_db)):
     bid = result.scalar_one_or_none()
     if not bid:
         raise HTTPException(status_code=404, detail="No bids found for this job")
-
     return {
-        "job_id": job_id,
+        "job_id":      job_id,
         "speed":       {"provider_id": bid.speed_agent_pick, "reason": bid.speed_reason},
         "cost":        {"provider_id": bid.cost_agent_pick,  "reason": bid.cost_reason},
         "reliability": {"provider_id": bid.reliability_pick, "reason": bid.reliability_reason},

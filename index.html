@@ -32,7 +32,6 @@
       </h2>
       <div class="flex gap-4">
         <div class="flex-1 border" id="map"></div>
-
         <div id="provider-sidebar" class="w-72 border p-4 text-xs space-y-3 hidden">
           <div class="flex items-center justify-between">
             <span id="ps-name" class="font-bold text-base"></span>
@@ -72,24 +71,26 @@
     <!-- Jobs Table -->
     <section>
       <h2 class="text-xs font-semibold uppercase tracking-widest text-gray-400 mb-3">
-        Jobs <span class="text-gray-400 font-normal normal-case">(click a row to see agent bids)</span>
+        Jobs <span class="text-gray-400 font-normal normal-case">(click row to see agent bids)</span>
       </h2>
       <table class="w-full border-collapse">
         <thead>
           <tr class="border-b text-left text-xs text-gray-400">
-            <th class="pb-2 pr-6">ID</th>
-            <th class="pb-2 pr-6">Status</th>
-            <th class="pb-2 pr-6">Task Type</th>
-            <th class="pb-2 pr-6">Provider</th>
-            <th class="pb-2">Result</th>
+            <th class="pb-2 pr-4">ID</th>
+            <th class="pb-2 pr-4">Status</th>
+            <th class="pb-2 pr-4">Task Type</th>
+            <th class="pb-2 pr-4">Provider</th>
+            <th class="pb-2 pr-4">Retries</th>
+            <th class="pb-2 pr-4">Result</th>
+            <th class="pb-2">Diagnosis</th>
           </tr>
         </thead>
         <tbody id="jobs-body">
-          <tr><td colspan="5" class="py-4 text-gray-300">Loading…</td></tr>
+          <tr><td colspan="7" class="py-4 text-gray-300">Loading…</td></tr>
         </tbody>
       </table>
 
-      <!-- Phase 3 — Bid transparency panel -->
+      <!-- Bid transparency panel -->
       <div id="bid-panel" class="hidden mt-4 border p-4 text-xs space-y-3">
         <div class="flex items-center justify-between">
           <span class="font-semibold">Agent Bids — Job <span id="bid-job-id"></span></span>
@@ -97,28 +98,24 @@
             class="text-gray-400 hover:text-gray-600">✕</button>
         </div>
         <div class="grid grid-cols-4 gap-3">
-          <!-- SpeedAgent -->
           <div class="border p-3 space-y-1">
             <div class="font-semibold text-blue-600">SpeedAgent</div>
             <div class="text-gray-400">Picked Provider</div>
             <div id="bid-speed-id" class="font-bold text-lg"></div>
             <div id="bid-speed-reason" class="text-gray-500 leading-tight"></div>
           </div>
-          <!-- CostAgent -->
           <div class="border p-3 space-y-1">
             <div class="font-semibold text-green-600">CostAgent</div>
             <div class="text-gray-400">Picked Provider</div>
             <div id="bid-cost-id" class="font-bold text-lg"></div>
             <div id="bid-cost-reason" class="text-gray-500 leading-tight"></div>
           </div>
-          <!-- ReliabilityAgent -->
           <div class="border p-3 space-y-1">
             <div class="font-semibold text-yellow-600">ReliabilityAgent</div>
             <div class="text-gray-400">Picked Provider</div>
             <div id="bid-rel-id" class="font-bold text-lg"></div>
             <div id="bid-rel-reason" class="text-gray-500 leading-tight"></div>
           </div>
-          <!-- Arbiter -->
           <div class="border-2 border-gray-900 p-3 space-y-1">
             <div class="font-semibold text-gray-900">Arbiter ✓</div>
             <div class="text-gray-400">Final Decision</div>
@@ -158,7 +155,7 @@
       <h2 class="text-xs font-semibold uppercase tracking-widest text-gray-400 mb-3">
         Automation Status
       </h2>
-      <div class="grid grid-cols-5 gap-3 text-xs">
+      <div class="grid grid-cols-6 gap-3 text-xs">
         <div class="border p-3">
           <div class="text-gray-400 mb-1">Health Check</div>
           <div class="font-semibold text-green-600">Every 15s</div>
@@ -182,7 +179,12 @@
         <div class="border p-3">
           <div class="text-gray-400 mb-1">Context Arbiter</div>
           <div class="font-semibold text-green-600">Active</div>
-          <div class="text-gray-400 mt-1">Learns from job history</div>
+          <div class="text-gray-400 mt-1">Learns from history</div>
+        </div>
+        <div class="border p-3">
+          <div class="text-gray-400 mb-1">Auto-Retry</div>
+          <div class="font-semibold text-green-600">Active</div>
+          <div class="text-gray-400 mt-1">Diagnosis + re-queue</div>
         </div>
       </div>
     </section>
@@ -223,10 +225,9 @@
           markers[p.id].setLatLng([p.latitude, p.longitude]);
           markers[p.id].setIcon(icon);
         } else {
-          const m = L.marker([p.latitude, p.longitude], { icon })
+          markers[p.id] = L.marker([p.latitude, p.longitude], { icon })
             .addTo(map)
             .on("click", () => openSidebar(p));
-          markers[p.id] = m;
         }
         markers[p.id].unbindTooltip();
         markers[p.id].bindTooltip(
@@ -300,38 +301,28 @@
       setTimeout(() => msg.textContent = "", 6000);
     }
 
-    // ---------------------------------------------------------------------------
-    // Phase 3 — Bid transparency
-    // ---------------------------------------------------------------------------
-
     async function showBids(jobId) {
       const res = await fetch(`/jobs/${jobId}/bids`);
       if (!res.ok) return;
       const data = await res.json();
-
-      document.getElementById("bid-job-id").textContent      = jobId;
-      document.getElementById("bid-speed-id").textContent    = `#${data.speed?.provider_id ?? "—"}`;
-      document.getElementById("bid-speed-reason").textContent = data.speed?.reason ?? "";
-      document.getElementById("bid-cost-id").textContent     = `#${data.cost?.provider_id ?? "—"}`;
-      document.getElementById("bid-cost-reason").textContent  = data.cost?.reason ?? "";
-      document.getElementById("bid-rel-id").textContent      = `#${data.reliability?.provider_id ?? "—"}`;
-      document.getElementById("bid-rel-reason").textContent   = data.reliability?.reason ?? "";
-      document.getElementById("bid-arbiter-id").textContent  = `#${data.arbiter?.provider_id ?? "—"}`;
+      document.getElementById("bid-job-id").textContent       = jobId;
+      document.getElementById("bid-speed-id").textContent     = `#${data.speed?.provider_id ?? "—"}`;
+      document.getElementById("bid-speed-reason").textContent  = data.speed?.reason ?? "";
+      document.getElementById("bid-cost-id").textContent      = `#${data.cost?.provider_id ?? "—"}`;
+      document.getElementById("bid-cost-reason").textContent   = data.cost?.reason ?? "";
+      document.getElementById("bid-rel-id").textContent       = `#${data.reliability?.provider_id ?? "—"}`;
+      document.getElementById("bid-rel-reason").textContent    = data.reliability?.reason ?? "";
+      document.getElementById("bid-arbiter-id").textContent   = `#${data.arbiter?.provider_id ?? "—"}`;
       document.getElementById("bid-arbiter-reason").textContent = data.arbiter?.reason ?? "";
-
       document.getElementById("bid-panel").classList.remove("hidden");
     }
-
-    // ---------------------------------------------------------------------------
-    // Tables
-    // ---------------------------------------------------------------------------
 
     function statusBadge(s) {
       const map = {
         online: "text-green-600", offline: "text-red-500",
         running: "text-blue-600", migrating: "text-yellow-500",
         pending: "text-gray-400", failed: "text-red-500",
-        completed: "text-green-600",
+        completed: "text-green-600", retrying: "text-yellow-500",
       };
       return `<span class="${map[s] || "text-gray-500"} font-semibold">${s}</span>`;
     }
@@ -394,22 +385,28 @@
       const jobs  = await res.json();
       const tbody = document.getElementById("jobs-body");
       if (!jobs.length) {
-        tbody.innerHTML = `<tr><td colspan="5" class="py-4 text-gray-300">No jobs yet.</td></tr>`;
+        tbody.innerHTML = `<tr><td colspan="7" class="py-4 text-gray-300">No jobs yet.</td></tr>`;
         return;
       }
       tbody.innerHTML = jobs.map(j => `
         <tr class="border-b last:border-0 cursor-pointer hover:bg-gray-50"
             onclick="showBids(${j.id})">
-          <td class="py-2 pr-6 text-gray-400">${j.id}</td>
-          <td class="py-2 pr-6">${statusBadge(j.status)}</td>
-          <td class="py-2 pr-6 text-gray-500">${j.task_type ?? "—"}</td>
-          <td class="py-2 pr-6">${j.current_provider_id ?? "—"}</td>
-          <td class="py-2 text-gray-500 max-w-xs truncate">
+          <td class="py-2 pr-4 text-gray-400">${j.id}</td>
+          <td class="py-2 pr-4">${statusBadge(j.status)}</td>
+          <td class="py-2 pr-4 text-gray-500">${j.task_type ?? "—"}</td>
+          <td class="py-2 pr-4">${j.current_provider_id ?? "—"}</td>
+          <td class="py-2 pr-4 ${j.retry_count > 0 ? 'text-yellow-500' : 'text-gray-400'}">
+            ${j.retry_count ?? 0}
+          </td>
+          <td class="py-2 pr-4 max-w-xs truncate">
             ${j.result
-              ? `<span class="text-green-600">${j.result.substring(0, 80)}</span>`
+              ? `<span class="text-green-600">${j.result.substring(0, 60)}</span>`
               : j.error
-                ? `<span class="text-red-400">${j.error.substring(0, 80)}</span>`
+                ? `<span class="text-red-400">${j.error.substring(0, 60)}</span>`
                 : "—"}
+          </td>
+          <td class="py-2 text-gray-400 max-w-xs truncate text-xs">
+            ${j.diagnosis ? j.diagnosis.substring(0, 80) : "—"}
           </td>
         </tr>`).join("");
     }
