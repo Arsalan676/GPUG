@@ -301,6 +301,13 @@
       setTimeout(() => msg.textContent = "", 6000);
     }
 
+    function providerName(id) {
+        if (!id) return "-";
+        const p = allProviders.find(p => p.id === id);
+        return p ? p.name : `#${id}`;
+
+    }
+
     async function showBids(jobId) {
       const res = await fetch(`/jobs/${jobId}/bids`);
       if (!res.ok) return;
