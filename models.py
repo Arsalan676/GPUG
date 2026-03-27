@@ -34,10 +34,10 @@ class Job(Base):
     result              = Column(Text, nullable=True)
     error               = Column(Text, nullable=True)
     created_at          = Column(DateTime, server_default=func.now())
-    # Phase 4
     retry_count         = Column(Integer, default=0)
-    excluded_providers  = Column(String, default="")   # comma-separated provider IDs to skip
-    diagnosis           = Column(Text, nullable=True)  # LLM failure diagnosis
+    excluded_providers  = Column(String, default="")
+    diagnosis           = Column(Text, nullable=True)
+    budget              = Column(Float, nullable=True)   # buyer's max $/hr (optional)
 
 
 class BiddingResult(Base):

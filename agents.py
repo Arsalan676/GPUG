@@ -195,6 +195,68 @@ Respond with ONLY valid JSON:
         return {"accept": True, "reason": "Fallback accept", "counter_price": None}
 
 # ---------------------------------------------------------------------------
+# NegotiationAgent — broker between buyer budget and provider price
+# ---------------------------------------------------------------------------
+
+def negotiate_price(
+    job_budget: Optional[float],
+    provider_name: str,
+    provider_price: float,
+    provider_stats: dict,
+    task_type: str,
+    rejection_reason: str,
+) -> dict:
+    """
+    NegotiationAgent proposes a compromise price when a provider rejected a job.
+
+    Returns:
+        {
+          "proposed_price": float,
+          "justification":  str,
+          "viable":         bool   # False = gap too large, don't bother asking
+        }
+    """
+    budget_text = f"${job_budget:.2f}/hr" if job_budget else "not specified (use market rate)"
+
+    prompt = f"""You are the NegotiationAgent in a P2P GPU compute marketplace.
+A provider rejected a job. Your goal is to find a compromise price both sides can accept.
+
+Provider: {provider_name}
+Provider's listed price: ${provider_price:.2f}/hr
+Provider's rejection reason: {rejection_reason}
+Provider's current state:
+{json.dumps(provider_stats, indent=2)}
+
+Buyer's budget: {budget_text}
+Task type: {task_type}
+
+Your job:
+- Propose a fair compromise price between the buyer's budget and provider's listed price
+- If buyer has no budget, propose a small discount (5-10%) to incentivise the provider to accept
+- Mark viable=false if the gap is more than 50% (not worth negotiating)
+- Mark viable=false if the rejection was due to hardware mismatch (price won't fix that)
+- Mark viable=true if the rejection was price-related and a middle ground exists
+
+Respond with ONLY valid JSON:
+{{
+  "proposed_price": <float>,
+  "justification": "<one sentence explaining the proposed price>",
+  "viable": <true|false>
+}}"""
+    try:
+        result = _call_llm(prompt)
+        result["proposed_price"] = float(result.get("proposed_price", provider_price))
+        if not isinstance(result.get("viable"), bool):
+            result["viable"] = True
+        return result
+    except Exception:
+        return {
+            "proposed_price": provider_price,
+            "justification":  "Fallback — offering listed price",
+            "viable":         True,
+        }
+    
+# ---------------------------------------------------------------------------
 # Agent nodes
 # ---------------------------------------------------------------------------
 

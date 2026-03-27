@@ -13,7 +13,8 @@ from sqlalchemy.future import select
 
 from database import get_db, init_db
 from models import Provider, Job, BiddingResult, JobHistory
-from agents import run_bidding, detect_task_type, diagnose_failure
+from agents import run_bidding, detect_task_type, diagnose_failure, evaluate_job_as_seller, negotiate_price
+
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("resourcex")
@@ -234,15 +235,26 @@ async def _do_migrate(job: Job, db: AsyncSession) -> None:
         job.excluded_providers or ""
     )
 
-    seller_results = await broadcast_for_seller_bids(candidates, job)
+    accepted, rejected = await broadcast_for_seller_bids(candidates, job)
+
+    if not accepted and rejected:
+        log.info("Migration Job %s: all rejected — NegotiationAgent starting", job.id)
+        accepted = await _negotiate_with_providers(rejected, job)
+
+    if not accepted:
+        job.status = "failed"
+        await db.commit()
+        await _save_job_history(job, "failed", "No providers accepted after negotiation", db)
+        return
+
     accepted_dicts = []
-    for p, eff_price in seller_results:
+    for p, eff_price in accepted:
         d = provider_to_dict(p)
         d["price"] = eff_price
         accepted_dicts.append(d)
 
     history   = await _get_job_history(job.task_type, db)
-    bid_state = await run_bidding([provider_to_dict(p) for p in candidates], history)
+    bid_state = await run_bidding(accepted_dicts, history)
     winner    = bid_state["winner"]
 
     job.current_provider_id = winner["provider_id"]
@@ -252,6 +264,7 @@ async def _do_migrate(job: Job, db: AsyncSession) -> None:
 
     if job.script:
         await _send_to_provider(job, winner["provider_id"], db)
+
 
  
 
@@ -282,14 +295,22 @@ async def queue_drain_loop():
                         job.excluded_providers or ""
                     )
 
-                    # ── SellerAgent bilateral auction ──────────────────────
-                    seller_results = await broadcast_for_seller_bids(candidates, job)
-                    # seller_results: list of (provider, effective_price)
-                    # Build provider dicts with effective (possibly counter) price
+                    # ── Phase: SellerAgent bilateral auction ───────────────
+                    accepted, rejected = await broadcast_for_seller_bids(candidates, job)
+
+                    # ── Phase: NegotiationAgent if all rejected ────────────
+                    if not accepted and rejected:
+                        log.info("Job %s: all providers rejected — NegotiationAgent starting", job.id)
+                        accepted = await _negotiate_with_providers(rejected, job)
+
+                    if not accepted:
+                        log.warning("Job %s: negotiation failed — staying pending", job.id)
+                        continue
+
                     accepted_dicts = []
-                    for p, eff_price in seller_results:
+                    for p, eff_price in accepted:
                         d = provider_to_dict(p)
-                        d["price"] = eff_price  # use counter-price if offered
+                        d["price"] = eff_price
                         accepted_dicts.append(d)
 
                     history   = await _get_job_history(job.task_type, db)
@@ -300,11 +321,11 @@ async def queue_drain_loop():
                     job.status = "running"
                     await db.commit()
                     await _save_bidding_result(job.id, bid_state, db)
-
-                    log.info("Job %s auto-assigned → Provider %s", job.id, winner["provider_id"])
+                    log.info("Job %s assigned → Provider %s", job.id, winner["provider_id"])
 
                     if job.script:
                         await _send_to_provider(job, winner["provider_id"], db)
+
 
             except Exception as exc:
                 log.exception("Queue drain loop error: %s", exc)
@@ -337,18 +358,19 @@ async def _send_to_provider(job: Job, provider_id: int, db: AsyncSession) -> Non
         except Exception as e:
             log.error("Job %s failed to send to Provider %s: %s", job.id, provider.name, e)
 
-async def broadcast_for_seller_bids(providers: list, job: Job) -> list:
+async def broadcast_for_seller_bids(providers: list, job: Job) -> tuple[list, list]:
     """
     Sends job details to each provider's /bid endpoint.
-    Each provider's SellerAgent evaluates and responds accept/reject.
-    Returns the subset of providers that accepted (with their effective price).
-    Falls back to all providers if none respond or none accept.
+    Returns:
+        accepted: list of (provider, effective_price)
+        rejected: list of (provider, rejection_reason)
     """
     accepted = []
+    rejected = []
 
     async def _ask_one(provider):
         if not provider.ping_url:
-            # No agent running — orchestrator accepts on provider's behalf
+            # Seed providers with no agent — auto-accept at listed price
             accepted.append((provider, provider.price))
             return
 
@@ -364,27 +386,94 @@ async def broadcast_for_seller_bids(providers: list, job: Job) -> list:
             data = resp.json()
             if data.get("accept"):
                 effective_price = data.get("counter_price") or provider.price
-                log.info(
-                    "SellerAgent Provider %s ACCEPTED Job %s at $%.2f — %s",
-                    provider.name, job.id, effective_price, data.get("reason", "")
-                )
+                log.info("SellerAgent %s ACCEPTED Job %s at $%.2f — %s",
+                         provider.name, job.id, effective_price, data.get("reason", ""))
                 accepted.append((provider, effective_price))
             else:
-                log.info(
-                    "SellerAgent Provider %s REJECTED Job %s — %s",
-                    provider.name, job.id, data.get("reason", "")
-                )
+                reason = data.get("reason", "No reason given")
+                log.info("SellerAgent %s REJECTED Job %s — %s", provider.name, job.id, reason)
+                rejected.append((provider, reason))
         except Exception:
-            # Provider agent unreachable — include anyway (seed providers have no agent)
+            # Agent unreachable — include at listed price
             accepted.append((provider, provider.price))
 
     await asyncio.gather(*[_ask_one(p) for p in providers])
 
-    if not accepted:
-        log.warning("No providers accepted Job %s — falling back to all candidates", job.id)
-        return [(p, p.price) for p in providers]
+    if not accepted and not rejected:
+        log.warning("No providers responded for Job %s — using all candidates", job.id)
+        return [(p, p.price) for p in providers], []
 
-    return accepted
+    return accepted, rejected
+
+async def _negotiate_with_providers(
+    rejected: list,   # list of (provider, rejection_reason)
+    job: Job,
+) -> list:
+    """
+    NegotiationAgent: called when all SellerAgents reject.
+    Proposes a compromise price to each rejected provider.
+    Returns list of (provider, negotiated_price) for those that accept.
+    """
+    negotiated = []
+
+    async def _try_negotiate(provider, rejection_reason):
+        provider_stats = {
+            "gpu_spec":      provider.gpu_spec,
+            "cpu_usage":     provider.cpu_usage or 0,
+            "memory_usage":  provider.memory_usage or 0,
+            "storage_usage": provider.storage_usage or 0,
+            "supported_tasks": provider.supported_tasks or "",
+            "price":         provider.price,
+        }
+
+        loop     = asyncio.get_event_loop()
+        proposal = await loop.run_in_executor(
+            None,
+            negotiate_price,
+            job.budget,
+            provider.name,
+            provider.price,
+            provider_stats,
+            job.task_type or "General Compute",
+            rejection_reason,
+        )
+
+        if not proposal.get("viable"):
+            log.info("NegotiationAgent: gap too large for Provider %s — skipping", provider.name)
+            return
+
+        proposed_price = proposal["proposed_price"]
+        log.info("NegotiationAgent proposing $%.2f to Provider %s — %s",
+                 proposed_price, provider.name, proposal["justification"])
+
+        if not provider.ping_url:
+            # Seed provider — accept negotiated price directly
+            negotiated.append((provider, proposed_price))
+            return
+
+        bid_url = provider.ping_url.replace("/health", "/bid")
+        try:
+            async with httpx.AsyncClient(timeout=5) as client:
+                resp = await client.post(bid_url, json={
+                    "job_id":        job.id,
+                    "task_type":     job.task_type or "General Compute",
+                    "script":        job.script or "",
+                    "offered_price": proposed_price,   # new negotiated price
+                })
+            data = resp.json()
+            if data.get("accept"):
+                final_price = data.get("counter_price") or proposed_price
+                log.info("NegotiationAgent: Provider %s ACCEPTED at $%.2f",
+                         provider.name, final_price)
+                negotiated.append((provider, final_price))
+            else:
+                log.info("NegotiationAgent: Provider %s still rejected at $%.2f",
+                         provider.name, proposed_price)
+        except Exception as e:
+            log.warning("NegotiationAgent: could not reach Provider %s — %s", provider.name, e)
+
+    await asyncio.gather(*[_try_negotiate(p, r) for p, r in rejected])
+    return negotiated
 
 # ---------------------------------------------------------------------------
 # App lifecycle
@@ -678,6 +767,7 @@ async def list_providers(
 class JobCreateSchema(BaseModel):
     script:    Optional[str] = None
     task_type: Optional[str] = None
+    budget:    Optional[float] = None     
 
 
 @app.post("/jobs")
@@ -691,7 +781,8 @@ async def create_job(data: JobCreateSchema = None, db: AsyncSession = Depends(ge
         task_type = await loop.run_in_executor(None, detect_task_type, data.script)
         log.info("Auto-detected task type: %s", task_type)
 
-    job = Job(status="pending", task_type=task_type, script=data.script)
+    job = Job(status="pending", task_type=task_type, script=data.script, budget=data.budget)
+
     db.add(job)
     await db.commit()
     await db.refresh(job)
