@@ -8,7 +8,7 @@
 </head>
 <body class="bg-white text-gray-900 font-mono text-sm">
 
-  <div class="max-w-5xl mx-auto px-6 py-10 space-y-10">
+  <div class="max-w-6xl mx-auto px-6 py-10 space-y-10">
 
     <!-- Header -->
     <div class="flex items-center justify-between border-b pb-4">
@@ -17,12 +17,13 @@
     </div>
 
     <!-- Actions -->
-    <div class="flex gap-3">
+    <div class="flex gap-3 items-center">
       <button onclick="createJob()"
         class="px-4 py-2 border border-gray-900 hover:bg-gray-900 hover:text-white transition-colors text-xs font-semibold">
         + Create Job
       </button>
-      <span id="action-msg" class="text-xs text-gray-500 self-center"></span>
+      <span class="text-xs text-gray-400">Jobs are auto-assigned within 5 seconds.</span>
+      <span id="action-msg" class="text-xs text-blue-600 ml-auto"></span>
     </div>
 
     <!-- Jobs Table -->
@@ -54,21 +55,41 @@
             <th class="pb-2 pr-6">GPU</th>
             <th class="pb-2 pr-6">$/hr</th>
             <th class="pb-2 pr-6">Reliability</th>
+            <th class="pb-2 pr-6">Failures</th>
             <th class="pb-2">Status</th>
           </tr>
         </thead>
         <tbody id="providers-body">
-          <tr><td colspan="6" class="py-4 text-gray-300">Loading…</td></tr>
+          <tr><td colspan="7" class="py-4 text-gray-300">Loading…</td></tr>
         </tbody>
       </table>
+    </section>
+
+    <!-- Automation Status -->
+    <section class="border-t pt-6">
+      <h2 class="text-xs font-semibold uppercase tracking-widest text-gray-400 mb-3">Automation Status</h2>
+      <div class="grid grid-cols-3 gap-4 text-xs">
+        <div class="border p-4">
+          <div class="text-gray-400 mb-1">Health Check + Ping</div>
+          <div class="font-semibold text-green-600">Running — every 15s</div>
+          <div class="text-gray-400 mt-1">Real HTTP ping + reliability decay</div>
+        </div>
+        <div class="border p-4">
+          <div class="text-gray-400 mb-1">Queue Drain</div>
+          <div class="font-semibold text-green-600">Running — every 5s</div>
+          <div class="text-gray-400 mt-1">Auto-assigns pending jobs</div>
+        </div>
+        <div class="border p-4">
+          <div class="text-gray-400 mb-1">Auto-Migration</div>
+          <div class="font-semibold text-green-600">Active</div>
+          <div class="text-gray-400 mt-1">Re-bids on provider failure</div>
+        </div>
+      </div>
     </section>
 
   </div>
 
   <script>
-    // -----------------------------------------------------------------------
-    // Polling
-    // -----------------------------------------------------------------------
     const POLL_MS = 4000;
 
     function statusBadge(s) {
@@ -83,12 +104,24 @@
       return `<span class="${map[s] || 'text-gray-500'} font-semibold">${s}</span>`;
     }
 
+    function reliabilityBar(score) {
+      const pct   = Math.round(score * 100);
+      const color = pct > 80 ? "bg-green-500" : pct > 50 ? "bg-yellow-400" : "bg-red-400";
+      return `
+        <div class="flex items-center gap-2">
+          <div class="w-16 bg-gray-100 h-1.5">
+            <div class="${color} h-1.5" style="width:${pct}%"></div>
+          </div>
+          <span>${pct}%</span>
+        </div>`;
+    }
+
     async function fetchProviders() {
       const res = await fetch("/providers");
       const providers = await res.json();
       const tbody = document.getElementById("providers-body");
       if (!providers.length) {
-        tbody.innerHTML = `<tr><td colspan="6" class="py-4 text-gray-300">No providers.</td></tr>`;
+        tbody.innerHTML = `<tr><td colspan="7" class="py-4 text-gray-300">No providers.</td></tr>`;
         return;
       }
       tbody.innerHTML = providers.map(p => `
@@ -97,7 +130,8 @@
           <td class="py-2 pr-6">${p.name}</td>
           <td class="py-2 pr-6 text-gray-500">${p.gpu_spec}</td>
           <td class="py-2 pr-6">$${p.price.toFixed(2)}</td>
-          <td class="py-2 pr-6">${(p.reliability_score * 100).toFixed(0)}%</td>
+          <td class="py-2 pr-6">${reliabilityBar(p.reliability_score)}</td>
+          <td class="py-2 pr-6 ${p.consecutive_failures >= 2 ? 'text-red-400' : 'text-gray-400'}">${p.consecutive_failures}</td>
           <td class="py-2">${statusBadge(p.status)}</td>
         </tr>`).join("");
     }
@@ -130,9 +164,9 @@
       const msg = document.getElementById("action-msg");
       msg.textContent = "Creating job…";
       await fetch("/jobs", { method: "POST" });
-      msg.textContent = "Job created.";
+      msg.textContent = "Job created — auto-assign in progress.";
       await fetchJobs();
-      setTimeout(() => msg.textContent = "", 3000);
+      setTimeout(() => msg.textContent = "", 4000);
     }
 
     async function triggerBid(jobId) {
@@ -155,7 +189,6 @@
       await Promise.all([fetchProviders(), fetchJobs()]);
     }
 
-    // Boot
     tick();
     setInterval(tick, 1000);
     poll();
