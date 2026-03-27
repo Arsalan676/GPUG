@@ -76,20 +76,9 @@ Respond with ONLY valid JSON:
 
 # ---------------------------------------------------------------------------
 # Phase 4 — Failure diagnosis agent
-# LLM reads the error output and reasons about what went wrong.
-# Returns a diagnosis + recommended action so the orchestrator
-# can update provider flags and decide whether to retry.
 # ---------------------------------------------------------------------------
 
-DIAGNOSIS_ACTIONS = ["retry_different_provider", "retry_same_provider", "abort"]
-
 def diagnose_failure(error: str, provider_name: str, task_type: str) -> dict:
-    """
-    Analyzes an execution failure and returns:
-    - cause: what went wrong
-    - action: what the orchestrator should do next
-    - provider_fault: whether the provider caused the failure
-    """
     prompt = f"""You are the DiagnosisAgent in a P2P GPU compute marketplace.
 A job has failed on a provider. Analyze the error and decide what to do next.
 
@@ -97,8 +86,6 @@ Provider: {provider_name}
 Task type: {task_type}
 Error output:
 {error[:2000]}
-
-Classify the failure and recommend an action.
 
 Possible actions:
 - "retry_different_provider" — error is provider-side (out of memory, hardware fault, crash)
@@ -116,15 +103,16 @@ Respond with ONLY valid JSON:
         return _call_llm(prompt)
     except Exception:
         return {
-            "cause":           "Unknown error",
-            "action":          "retry_different_provider",
-            "provider_fault":  True,
-            "recommendation":  "Retry on a different provider",
+            "cause":          "Unknown error",
+            "action":         "retry_different_provider",
+            "provider_fault": True,
+            "recommendation": "Retry on a different provider",
         }
 
+
 # ---------------------------------------------------------------------------
-# SellerAgent — runs on the provider side via /bid endpoint
-# Evaluates an incoming job and decides accept / reject / counter-price
+# SellerAgent — evaluates incoming jobs from provider perspective
+# Now also supports auto-scheduling when provider is busy but not overloaded
 # ---------------------------------------------------------------------------
 
 def evaluate_job_as_seller(
@@ -135,17 +123,13 @@ def evaluate_job_as_seller(
     job_history: list,
 ) -> dict:
     """
-    SellerAgent evaluates an incoming job from the provider's perspective.
-
-    provider_stats keys: gpu_spec, cpu_usage, memory_usage, storage_usage,
-                         supported_tasks, price, credits
-    job_history:         last 5 outcomes for this task_type
-
     Returns:
         {
           "accept":        bool,
+          "schedule":      bool,       # True = accept later, not now
+          "wait_minutes":  int | None, # how long to wait if schedule=True
           "reason":        str,
-          "counter_price": float | None   # None = accept at offered_price
+          "counter_price": float | None
         }
     """
     history_text = ""
@@ -157,7 +141,7 @@ Use this to judge whether this type of job tends to run well.
 """
 
     prompt = f"""You are the SellerAgent for a GPU provider in a P2P compute marketplace.
-A buyer has submitted a job. Evaluate whether you should accept it.
+A buyer has submitted a job. Evaluate whether you should accept, schedule, or reject it.
 
 Provider hardware & current state:
 {json.dumps(provider_stats, indent=2)}
@@ -170,32 +154,44 @@ Incoming job:
 {history_text}
 
 Decision rules:
-- Reject if cpu_usage > 85 or memory_usage > 90 (overloaded)
-- Reject if task_type is not in supported_tasks
-- Reject if the script looks like it needs more VRAM than your GPU has
-- Accept if price >= your listed price
-- Counter-price (higher) if you are in high demand (cpu_usage > 60) but can still handle it
-- Accept at offered_price if utilization is low and job fits your hardware
+- REJECT if cpu_usage > 85 or memory_usage > 90 (overloaded now AND later)
+- REJECT if task_type is not in supported_tasks
+- REJECT if the script looks like it needs more VRAM than your GPU has
+- SCHEDULE (accept later) if cpu_usage is 60-85: set schedule=true, estimate wait_minutes based on load
+- ACCEPT if price >= your listed price and utilization is low
+- COUNTER-PRICE (higher) if cpu_usage > 50 but can still handle it
 
 Respond with ONLY valid JSON:
 {{
   "accept": <true|false>,
+  "schedule": <true|false>,
+  "wait_minutes": <int or null>,
   "reason": "<one sentence>",
   "counter_price": <float or null>
 }}"""
     try:
         result = _call_llm(prompt)
-        # Validate
         if not isinstance(result.get("accept"), bool):
             result["accept"] = True
+        if not isinstance(result.get("schedule"), bool):
+            result["schedule"] = False
         if result.get("counter_price") is not None:
             result["counter_price"] = float(result["counter_price"])
+        if result.get("wait_minutes") is not None:
+            result["wait_minutes"] = int(result["wait_minutes"])
         return result
     except Exception:
-        return {"accept": True, "reason": "Fallback accept", "counter_price": None}
+        return {
+            "accept":        True,
+            "schedule":      False,
+            "wait_minutes":  None,
+            "reason":        "Fallback accept",
+            "counter_price": None,
+        }
+
 
 # ---------------------------------------------------------------------------
-# NegotiationAgent — broker between buyer budget and provider price
+# NegotiationAgent
 # ---------------------------------------------------------------------------
 
 def negotiate_price(
@@ -206,16 +202,6 @@ def negotiate_price(
     task_type: str,
     rejection_reason: str,
 ) -> dict:
-    """
-    NegotiationAgent proposes a compromise price when a provider rejected a job.
-
-    Returns:
-        {
-          "proposed_price": float,
-          "justification":  str,
-          "viable":         bool   # False = gap too large, don't bother asking
-        }
-    """
     budget_text = f"${job_budget:.2f}/hr" if job_budget else "not specified (use market rate)"
 
     prompt = f"""You are the NegotiationAgent in a P2P GPU compute marketplace.
@@ -230,17 +216,14 @@ Provider's current state:
 Buyer's budget: {budget_text}
 Task type: {task_type}
 
-Your job:
-- Propose a fair compromise price between the buyer's budget and provider's listed price
-- If buyer has no budget, propose a small discount (5-10%) to incentivise the provider to accept
-- Mark viable=false if the gap is more than 50% (not worth negotiating)
-- Mark viable=false if the rejection was due to hardware mismatch (price won't fix that)
-- Mark viable=true if the rejection was price-related and a middle ground exists
+- Propose a fair compromise price
+- Mark viable=false if gap is more than 50% or rejection was hardware mismatch
+- Mark viable=true if rejection was price-related and a middle ground exists
 
 Respond with ONLY valid JSON:
 {{
   "proposed_price": <float>,
-  "justification": "<one sentence explaining the proposed price>",
+  "justification": "<one sentence>",
   "viable": <true|false>
 }}"""
     try:
@@ -255,50 +238,39 @@ Respond with ONLY valid JSON:
             "justification":  "Fallback — offering listed price",
             "viable":         True,
         }
-    
+
+
 # ---------------------------------------------------------------------------
 # Agent nodes
 # ---------------------------------------------------------------------------
 
 def speed_agent(state: BiddingState) -> BiddingState:
     prompt = f"""You are the SpeedAgent in a P2P compute marketplace.
-Analyze these providers and pick the ONE with the best performance/speed profile.
+Pick the ONE provider with the best performance/speed profile.
 Providers (JSON): {json.dumps(state["providers"])}
 
 Respond with ONLY valid JSON:
-{{
-  "provider_id": <int>,
-  "reason": "<one sentence>",
-  "score": <float 0-1>
-}}"""
+{{"provider_id": <int>, "reason": "<one sentence>", "score": <float 0-1>}}"""
     return {**state, "speed_bid": _call_llm(prompt)}
 
 
 def cost_agent(state: BiddingState) -> BiddingState:
     prompt = f"""You are the CostAgent in a P2P compute marketplace.
-Analyze these providers and pick the ONE with the lowest price for the workload.
+Pick the ONE provider with the lowest price for the workload.
 Providers (JSON): {json.dumps(state["providers"])}
 
 Respond with ONLY valid JSON:
-{{
-  "provider_id": <int>,
-  "reason": "<one sentence>",
-  "score": <float 0-1>
-}}"""
+{{"provider_id": <int>, "reason": "<one sentence>", "score": <float 0-1>}}"""
     return {**state, "cost_bid": _call_llm(prompt)}
 
 
 def reliability_agent(state: BiddingState) -> BiddingState:
     prompt = f"""You are the ReliabilityAgent in a P2P compute marketplace.
-Analyze these providers and pick the ONE with the highest reliability score.
+Pick the ONE provider with the highest reliability score.
 Providers (JSON): {json.dumps(state["providers"])}
 
 Respond with ONLY valid JSON:
-{{
-  "provider_id": <int>,
-  "reason": "<one sentence>",
-  "score": <float 0-1>
-}}"""
+{{"provider_id": <int>, "reason": "<one sentence>", "score": <float 0-1>}}"""
     return {**state, "reliability_bid": _call_llm(prompt)}
 
 
@@ -308,28 +280,21 @@ def arbiter_node(state: BiddingState) -> BiddingState:
         "cost":        state.get("cost_bid"),
         "reliability": state.get("reliability_bid"),
     }
-    history      = state.get("job_history") or []
     history_text = ""
-    if history:
+    if state.get("job_history"):
         history_text = f"""
-Past job outcomes for this task type (use this to inform your decision):
-{json.dumps(history, indent=2)}
-
-If a provider has recent failures, weight reliability higher.
-If a provider has a strong success record, factor that in positively.
+Past job outcomes for this task type:
+{json.dumps(state["job_history"], indent=2)}
+Weight reliability higher for providers with recent failures.
 """
     prompt = f"""You are the Arbiter in a P2P compute marketplace.
-Three specialist agents have submitted bids. Pick the single best provider
-by weighing speed (30%), cost (40%), reliability (30%).
+Pick the best provider weighing speed (30%), cost (40%), reliability (30%).
 {history_text}
 Bids: {json.dumps(bids)}
 All providers: {json.dumps(state["providers"])}
 
 Respond with ONLY valid JSON:
-{{
-  "provider_id": <int>,
-  "reason": "<one sentence explaining the overall decision, referencing history if relevant>"
-}}"""
+{{"provider_id": <int>, "reason": "<one sentence>"}}"""
     return {**state, "winner": _call_llm(prompt)}
 
 
@@ -343,7 +308,6 @@ def build_bidding_graph():
     g.add_node("CostAgent",        cost_agent)
     g.add_node("ReliabilityAgent", reliability_agent)
     g.add_node("Arbiter",          arbiter_node)
-
     g.set_entry_point("SpeedAgent")
     g.add_edge("SpeedAgent",       "CostAgent")
     g.add_edge("CostAgent",        "ReliabilityAgent")

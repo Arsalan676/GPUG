@@ -37,7 +37,8 @@ class Job(Base):
     retry_count         = Column(Integer, default=0)
     excluded_providers  = Column(String, default="")
     diagnosis           = Column(Text, nullable=True)
-    budget              = Column(Float, nullable=True)   # buyer's max $/hr (optional)
+    budget              = Column(Float, nullable=True)
+    scheduled_for       = Column(DateTime, nullable=True)   # auto-scheduling: retry after this time
 
 
 class BiddingResult(Base):

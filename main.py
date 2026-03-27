@@ -1,4 +1,5 @@
 import asyncio
+import datetime
 import logging
 import math
 from contextlib import asynccontextmanager
@@ -15,18 +16,18 @@ from database import get_db, init_db
 from models import Provider, Job, BiddingResult, JobHistory
 from agents import run_bidding, detect_task_type, diagnose_failure, evaluate_job_as_seller, negotiate_price
 
-
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("resourcex")
 
-HEALTH_CHECK_INTERVAL = 15
-PING_TIMEOUT          = 5
-FAILURE_DECAY         = 0.05
-FAILURE_RECOVER       = 0.02
-OFFLINE_THRESHOLD     = 3
-CPU_OVERLOAD          = 85.0
-MEMORY_OVERLOAD       = 90.0
-MAX_RETRIES           = 3
+HEALTH_CHECK_INTERVAL   = 15
+PING_TIMEOUT            = 5
+FAILURE_DECAY           = 0.05
+FAILURE_RECOVER         = 0.02
+OFFLINE_THRESHOLD       = 3
+CPU_OVERLOAD            = 85.0
+MEMORY_OVERLOAD         = 90.0
+MAX_RETRIES             = 3
+SCHEDULE_CHECK_INTERVAL = 60   # seconds between schedule drain checks
 
 
 # ---------------------------------------------------------------------------
@@ -78,15 +79,11 @@ def _filter_overloaded(providers: list) -> list:
 
 
 def _filter_excluded(providers: list, excluded: str) -> list:
-    """
-    Phase 4 — strips providers that have already failed this job.
-    excluded is a comma-separated string of provider IDs e.g. "2,4"
-    """
     if not excluded:
         return providers
     excluded_ids = {int(x) for x in excluded.split(",") if x.strip().isdigit()}
     filtered = [p for p in providers if p.id not in excluded_ids]
-    return filtered if filtered else providers  # fallback if all excluded
+    return filtered if filtered else providers
 
 
 # ---------------------------------------------------------------------------
@@ -119,7 +116,6 @@ async def _save_bidding_result(job_id: int, bid_state: dict, db: AsyncSession) -
     cost  = bid_state.get("cost_bid") or {}
     rel   = bid_state.get("reliability_bid") or {}
     win   = bid_state.get("winner") or {}
-
     db.add(BiddingResult(
         job_id             = job_id,
         speed_agent_pick   = speed.get("provider_id"),
@@ -235,7 +231,7 @@ async def _do_migrate(job: Job, db: AsyncSession) -> None:
         job.excluded_providers or ""
     )
 
-    accepted, rejected = await broadcast_for_seller_bids(candidates, job)
+    accepted, rejected, scheduled = await broadcast_for_seller_bids(candidates, job)
 
     if not accepted and rejected:
         log.info("Migration Job %s: all rejected — NegotiationAgent starting", job.id)
@@ -266,8 +262,6 @@ async def _do_migrate(job: Job, db: AsyncSession) -> None:
         await _send_to_provider(job, winner["provider_id"], db)
 
 
- 
-
 # ---------------------------------------------------------------------------
 # Automation 3 — Job queue auto-drain
 # ---------------------------------------------------------------------------
@@ -295,17 +289,32 @@ async def queue_drain_loop():
                         job.excluded_providers or ""
                     )
 
-                    # ── Phase: SellerAgent bilateral auction ───────────────
-                    accepted, rejected = await broadcast_for_seller_bids(candidates, job)
-
-                    # ── Phase: NegotiationAgent if all rejected ────────────
-                    if not accepted and rejected:
-                        log.info("Job %s: all providers rejected — NegotiationAgent starting", job.id)
-                        accepted = await _negotiate_with_providers(rejected, job)
+                    accepted, rejected, scheduled = await broadcast_for_seller_bids(candidates, job)
 
                     if not accepted:
-                        log.warning("Job %s: negotiation failed — staying pending", job.id)
-                        continue
+                        # Auto-scheduling: some providers are busy but available later
+                        if scheduled:
+                            max_wait = max(w for _, w in scheduled)
+                            job.scheduled_for = (
+                                datetime.datetime.utcnow()
+                                + datetime.timedelta(minutes=max_wait)
+                            )
+                            job.status = "scheduled"
+                            await db.commit()
+                            log.info(
+                                "Job %s scheduled — providers busy, retrying in %d min",
+                                job.id, max_wait
+                            )
+                            continue
+
+                        # NegotiationAgent: all hard-rejected
+                        if rejected:
+                            log.info("Job %s: all providers rejected — NegotiationAgent starting", job.id)
+                            accepted = await _negotiate_with_providers(rejected, job)
+
+                        if not accepted:
+                            log.warning("Job %s: negotiation failed — staying pending", job.id)
+                            continue
 
                     accepted_dicts = []
                     for p, eff_price in accepted:
@@ -326,9 +335,37 @@ async def queue_drain_loop():
                     if job.script:
                         await _send_to_provider(job, winner["provider_id"], db)
 
-
             except Exception as exc:
                 log.exception("Queue drain loop error: %s", exc)
+
+
+# ---------------------------------------------------------------------------
+# Automation 4 — Schedule drain loop (re-queues scheduled jobs when ready)
+# ---------------------------------------------------------------------------
+
+async def schedule_drain_loop():
+    from database import AsyncSessionLocal
+
+    while True:
+        await asyncio.sleep(SCHEDULE_CHECK_INTERVAL)
+        async with AsyncSessionLocal() as db:
+            try:
+                now = datetime.datetime.utcnow()
+                result = await db.execute(
+                    select(Job).where(
+                        Job.status == "scheduled",
+                        Job.scheduled_for <= now,
+                    )
+                )
+                jobs = result.scalars().all()
+                for job in jobs:
+                    job.status       = "pending"
+                    job.scheduled_for = None
+                    log.info("Job %s re-queued from scheduled state", job.id)
+                if jobs:
+                    await db.commit()
+            except Exception as exc:
+                log.exception("Schedule drain loop error: %s", exc)
 
 
 # ---------------------------------------------------------------------------
@@ -358,19 +395,25 @@ async def _send_to_provider(job: Job, provider_id: int, db: AsyncSession) -> Non
         except Exception as e:
             log.error("Job %s failed to send to Provider %s: %s", job.id, provider.name, e)
 
-async def broadcast_for_seller_bids(providers: list, job: Job) -> tuple[list, list]:
+
+# ---------------------------------------------------------------------------
+# SellerAgent broadcast — returns (accepted, rejected, scheduled)
+# ---------------------------------------------------------------------------
+
+async def broadcast_for_seller_bids(
+    providers: list, job: Job
+) -> tuple[list, list, list]:
     """
-    Sends job details to each provider's /bid endpoint.
-    Returns:
-        accepted: list of (provider, effective_price)
-        rejected: list of (provider, rejection_reason)
+    accepted:  [(provider, effective_price)]
+    rejected:  [(provider, rejection_reason)]
+    scheduled: [(provider, wait_minutes)]
     """
-    accepted = []
-    rejected = []
+    accepted  = []
+    rejected  = []
+    scheduled = []
 
     async def _ask_one(provider):
         if not provider.ping_url:
-            # Seed providers with no agent — auto-accept at listed price
             accepted.append((provider, provider.price))
             return
 
@@ -384,58 +427,58 @@ async def broadcast_for_seller_bids(providers: list, job: Job) -> tuple[list, li
                     "offered_price": provider.price,
                 })
             data = resp.json()
+
             if data.get("accept"):
                 effective_price = data.get("counter_price") or provider.price
                 log.info("SellerAgent %s ACCEPTED Job %s at $%.2f — %s",
                          provider.name, job.id, effective_price, data.get("reason", ""))
                 accepted.append((provider, effective_price))
+
+            elif data.get("schedule"):
+                wait = data.get("wait_minutes") or 10
+                log.info("SellerAgent %s SCHEDULED Job %s in %d min — %s",
+                         provider.name, job.id, wait, data.get("reason", ""))
+                scheduled.append((provider, wait))
+
             else:
                 reason = data.get("reason", "No reason given")
                 log.info("SellerAgent %s REJECTED Job %s — %s", provider.name, job.id, reason)
                 rejected.append((provider, reason))
+
         except Exception:
-            # Agent unreachable — include at listed price
             accepted.append((provider, provider.price))
 
     await asyncio.gather(*[_ask_one(p) for p in providers])
 
-    if not accepted and not rejected:
+    if not accepted and not rejected and not scheduled:
         log.warning("No providers responded for Job %s — using all candidates", job.id)
-        return [(p, p.price) for p in providers], []
+        return [(p, p.price) for p in providers], [], []
 
-    return accepted, rejected
+    return accepted, rejected, scheduled
 
-async def _negotiate_with_providers(
-    rejected: list,   # list of (provider, rejection_reason)
-    job: Job,
-) -> list:
-    """
-    NegotiationAgent: called when all SellerAgents reject.
-    Proposes a compromise price to each rejected provider.
-    Returns list of (provider, negotiated_price) for those that accept.
-    """
+
+# ---------------------------------------------------------------------------
+# NegotiationAgent
+# ---------------------------------------------------------------------------
+
+async def _negotiate_with_providers(rejected: list, job: Job) -> list:
     negotiated = []
 
     async def _try_negotiate(provider, rejection_reason):
         provider_stats = {
-            "gpu_spec":      provider.gpu_spec,
-            "cpu_usage":     provider.cpu_usage or 0,
-            "memory_usage":  provider.memory_usage or 0,
-            "storage_usage": provider.storage_usage or 0,
+            "gpu_spec":        provider.gpu_spec,
+            "cpu_usage":       provider.cpu_usage or 0,
+            "memory_usage":    provider.memory_usage or 0,
+            "storage_usage":   provider.storage_usage or 0,
             "supported_tasks": provider.supported_tasks or "",
-            "price":         provider.price,
+            "price":           provider.price,
         }
 
         loop     = asyncio.get_event_loop()
         proposal = await loop.run_in_executor(
-            None,
-            negotiate_price,
-            job.budget,
-            provider.name,
-            provider.price,
-            provider_stats,
-            job.task_type or "General Compute",
-            rejection_reason,
+            None, negotiate_price,
+            job.budget, provider.name, provider.price,
+            provider_stats, job.task_type or "General Compute", rejection_reason,
         )
 
         if not proposal.get("viable"):
@@ -447,7 +490,6 @@ async def _negotiate_with_providers(
                  proposed_price, provider.name, proposal["justification"])
 
         if not provider.ping_url:
-            # Seed provider — accept negotiated price directly
             negotiated.append((provider, proposed_price))
             return
 
@@ -458,13 +500,12 @@ async def _negotiate_with_providers(
                     "job_id":        job.id,
                     "task_type":     job.task_type or "General Compute",
                     "script":        job.script or "",
-                    "offered_price": proposed_price,   # new negotiated price
+                    "offered_price": proposed_price,
                 })
             data = resp.json()
             if data.get("accept"):
                 final_price = data.get("counter_price") or proposed_price
-                log.info("NegotiationAgent: Provider %s ACCEPTED at $%.2f",
-                         provider.name, final_price)
+                log.info("NegotiationAgent: Provider %s ACCEPTED at $%.2f", provider.name, final_price)
                 negotiated.append((provider, final_price))
             else:
                 log.info("NegotiationAgent: Provider %s still rejected at $%.2f",
@@ -474,6 +515,7 @@ async def _negotiate_with_providers(
 
     await asyncio.gather(*[_try_negotiate(p, r) for p, r in rejected])
     return negotiated
+
 
 # ---------------------------------------------------------------------------
 # App lifecycle
@@ -485,9 +527,11 @@ async def lifespan(app: FastAPI):
     await _seed_providers()
     t1 = asyncio.create_task(health_check_loop())
     t2 = asyncio.create_task(queue_drain_loop())
+    t3 = asyncio.create_task(schedule_drain_loop())
     yield
     t1.cancel()
     t2.cancel()
+    t3.cancel()
 
 
 async def _seed_providers():
@@ -496,6 +540,21 @@ async def _seed_providers():
     async with AsyncSessionLocal() as db:
         result = await db.execute(select(Provider))
         if result.scalars().first():
+            # Always ensure LocalNode exists for demo execution
+            local_check = await db.execute(
+                select(Provider).where(Provider.name == "LocalNode")
+            )
+            if not local_check.scalar_one_or_none():
+                db.add(Provider(
+                    name="LocalNode", gpu_spec="Local Machine", price=1.00,
+                    reliability_score=0.90,
+                    ping_url="http://localhost:9001/health",
+                    supported_tasks="AI Training,Data Processing,Model Inference,General Compute",
+                    latitude=0.0, longitude=0.0,
+                    status="online", consecutive_failures=0,
+                ))
+                await db.commit()
+                log.info("Added LocalNode → localhost:9001")
             return
 
         demo = [
@@ -515,10 +574,17 @@ async def _seed_providers():
                      reliability_score=0.82, ping_url=None,
                      supported_tasks="Data Processing",
                      latitude=28.7041, longitude=77.1025),
+            # LocalNode — points to local provider_agent.py for real execution
+            Provider(name="LocalNode",   gpu_spec="Local Machine", price=1.00,
+                     reliability_score=0.90,
+                     ping_url="http://localhost:9001/health",
+                     supported_tasks="AI Training,Data Processing,Model Inference,General Compute",
+                     latitude=0.0, longitude=0.0,
+                     status="online", consecutive_failures=0),
         ]
         db.add_all(demo)
         await db.commit()
-        log.info("Seeded %d demo providers", len(demo))
+        log.info("Seeded %d demo providers (including LocalNode)", len(demo))
 
 
 app = FastAPI(title="ResourceX Orchestrator", lifespan=lifespan)
@@ -529,14 +595,14 @@ app = FastAPI(title="ResourceX Orchestrator", lifespan=lifespan)
 # ---------------------------------------------------------------------------
 
 class ProviderRegisterSchema(BaseModel):
-    name: str
-    gpu_spec: str
-    price: float
+    name:              str
+    gpu_spec:          str
+    price:             float
     reliability_score: float = 0.80
-    ping_url: Optional[str] = None
-    supported_tasks: Optional[str] = None
-    latitude: Optional[float] = None
-    longitude: Optional[float] = None
+    ping_url:          Optional[str]   = None
+    supported_tasks:   Optional[str]   = None
+    latitude:          Optional[float] = None
+    longitude:         Optional[float] = None
 
 
 @app.post("/providers/register", status_code=201)
@@ -603,15 +669,41 @@ async def provider_heartbeat(
 
 
 # ---------------------------------------------------------------------------
+# Dynamic pricing endpoint — called by provider_agent's pricing loop
+# ---------------------------------------------------------------------------
+
+class PriceUpdateSchema(BaseModel):
+    price: float
+
+
+@app.post("/providers/{provider_id}/price")
+async def update_provider_price(
+    provider_id: int,
+    data: PriceUpdateSchema,
+    db: AsyncSession = Depends(get_db),
+):
+    result = await db.execute(select(Provider).where(Provider.id == provider_id))
+    provider = result.scalar_one_or_none()
+    if not provider:
+        raise HTTPException(status_code=404, detail="Provider not found")
+
+    old_price      = provider.price
+    provider.price = data.price
+    await db.commit()
+    log.info("Provider %s price updated: $%.2f → $%.2f", provider.name, old_price, data.price)
+    return {"status": "ok", "old_price": old_price, "new_price": data.price}
+
+
+# ---------------------------------------------------------------------------
 # Phase 4 — Job result with auto-retry + diagnosis
 # ---------------------------------------------------------------------------
 
 class JobResultSchema(BaseModel):
     job_id:       int
     success:      bool
-    stdout:       Optional[str] = None
-    stderr:       Optional[str] = None
-    returncode:   Optional[int] = None
+    stdout:       Optional[str]   = None
+    stderr:       Optional[str]   = None
+    returncode:   Optional[int]   = None
     cpu_usage:    Optional[float] = None
     memory_usage: Optional[float] = None
 
@@ -631,9 +723,7 @@ async def receive_job_result(
     job.error  = data.stderr
 
     if data.success:
-        # ── SUCCESS PATH ──────────────────────────────────────────────────
         job.status = "completed"
-
         if job.current_provider_id:
             pr = await db.execute(
                 select(Provider).where(Provider.id == job.current_provider_id)
@@ -641,16 +731,12 @@ async def receive_job_result(
             provider = pr.scalar_one_or_none()
             if provider:
                 provider.credits = (provider.credits or 0) + provider.price
-                provider.reliability_score = min(
-                    1.0, provider.reliability_score + FAILURE_RECOVER
-                )
+                provider.reliability_score = min(1.0, provider.reliability_score + FAILURE_RECOVER)
                 log.info("Provider %s credited $%.2f", provider.name, provider.price)
-
         await _save_job_history(job, "success", "Execution completed successfully", db)
         await db.commit()
 
     else:
-        # ── FAILURE PATH — Phase 4 auto-retry ────────────────────────────
         failed_provider_id   = job.current_provider_id
         failed_provider_name = "unknown"
 
@@ -661,15 +747,11 @@ async def receive_job_result(
             provider = pr.scalar_one_or_none()
             if provider:
                 failed_provider_name = provider.name
-                provider.reliability_score = max(
-                    0.0, provider.reliability_score - FAILURE_DECAY
-                )
+                provider.reliability_score = max(0.0, provider.reliability_score - FAILURE_DECAY)
 
-        # Run diagnosis agent
         loop      = asyncio.get_event_loop()
         diagnosis = await loop.run_in_executor(
-            None,
-            diagnose_failure,
+            None, diagnose_failure,
             data.stderr or "No error output",
             failed_provider_name,
             job.task_type or "General Compute",
@@ -681,52 +763,28 @@ async def receive_job_result(
             f"{diagnosis.get('recommendation', '')}"
         )
 
-        log.warning(
-            "Job %s failed on Provider %s. Diagnosis: %s | Action: %s",
-            job.id, failed_provider_name,
-            diagnosis.get("cause"), diagnosis.get("action"),
-        )
-
         action = diagnosis.get("action", "retry_different_provider")
 
         if action == "abort" or (job.retry_count or 0) >= MAX_RETRIES:
-            # Script error or max retries hit — permanent failure
             job.status = "failed"
-            await _save_job_history(
-                job, "failed",
-                diagnosis.get("cause", "Execution failed"), db
-            )
-            log.error("Job %s permanently failed (action=%s retries=%s)",
-                      job.id, action, job.retry_count)
+            await _save_job_history(job, "failed", diagnosis.get("cause", "Execution failed"), db)
 
         elif action == "retry_same_provider":
-            # Transient error — re-queue without excluding provider
             job.status      = "pending"
             job.retry_count = (job.retry_count or 0) + 1
-            await _save_job_history(
-                job, "retrying",
-                f"Transient error, retrying same provider: {diagnosis.get('cause')}", db
-            )
-            log.info("Job %s retrying same provider (attempt %s)", job.id, job.retry_count)
+            await _save_job_history(job, "retrying",
+                f"Transient error, retrying same provider: {diagnosis.get('cause')}", db)
 
         else:
-            # retry_different_provider — add failed provider to exclusion list
             excluded = set()
             if job.excluded_providers:
                 excluded = {x for x in job.excluded_providers.split(",") if x}
             excluded.add(str(failed_provider_id))
-
             job.excluded_providers = ",".join(excluded)
             job.status             = "pending"
             job.retry_count        = (job.retry_count or 0) + 1
-            await _save_job_history(
-                job, "retrying",
-                f"Provider fault, retrying on different provider: {diagnosis.get('cause')}", db
-            )
-            log.info(
-                "Job %s re-queued excluding Provider %s (attempt %s)",
-                job.id, failed_provider_id, job.retry_count
-            )
+            await _save_job_history(job, "retrying",
+                f"Provider fault, retrying different provider: {diagnosis.get('cause')}", db)
 
         await db.commit()
 
@@ -744,7 +802,7 @@ async def health():
 
 @app.get("/providers")
 async def list_providers(
-    task_type: Optional[str] = Query(None),
+    task_type: Optional[str]   = Query(None),
     user_lat:  Optional[float] = Query(None),
     user_lon:  Optional[float] = Query(None),
     db: AsyncSession = Depends(get_db),
@@ -765,9 +823,9 @@ async def list_providers(
 
 
 class JobCreateSchema(BaseModel):
-    script:    Optional[str] = None
-    task_type: Optional[str] = None
-    budget:    Optional[float] = None     
+    script:    Optional[str]   = None
+    task_type: Optional[str]   = None
+    budget:    Optional[float] = None
 
 
 @app.post("/jobs")
@@ -782,7 +840,6 @@ async def create_job(data: JobCreateSchema = None, db: AsyncSession = Depends(ge
         log.info("Auto-detected task type: %s", task_type)
 
     job = Job(status="pending", task_type=task_type, script=data.script, budget=data.budget)
-
     db.add(job)
     await db.commit()
     await db.refresh(job)
@@ -791,49 +848,6 @@ async def create_job(data: JobCreateSchema = None, db: AsyncSession = Depends(ge
         "status":              job.status,
         "task_type":           job.task_type,
         "current_provider_id": job.current_provider_id,
-    }
-
-
-@app.post("/jobs/{job_id}/bid")
-async def trigger_bidding(job_id: int, db: AsyncSession = Depends(get_db)):
-    result = await db.execute(select(Job).where(Job.id == job_id))
-    job = result.scalar_one_or_none()
-    if not job:
-        raise HTTPException(status_code=404, detail="Job not found")
-
-    online = await db.execute(select(Provider).where(Provider.status == "online"))
-    online_providers = online.scalars().all()
-    if not online_providers:
-        raise HTTPException(status_code=503, detail="No online providers")
-
-    candidates = _filter_excluded(
-        _filter_overloaded(_filter_by_task(online_providers, job.task_type)),
-        job.excluded_providers or ""
-    )
-    history   = await _get_job_history(job.task_type, db)
-    bid_state = await run_bidding([provider_to_dict(p) for p in candidates], history)
-    winner    = bid_state["winner"]
-
-    job.current_provider_id = winner["provider_id"]
-    job.status = "running"
-    await db.commit()
-    await db.refresh(job)
-    await _save_bidding_result(job.id, bid_state, db)
-
-    if job.script:
-        await _send_to_provider(job, winner["provider_id"], db)
-
-    return {
-        "job_id":               job.id,
-        "status":               job.status,
-        "task_type":            job.task_type,
-        "assigned_provider_id": job.current_provider_id,
-        "arbiter_reason":       winner.get("reason", ""),
-        "bids": {
-            "speed":       bid_state.get("speed_bid"),
-            "cost":        bid_state.get("cost_bid"),
-            "reliability": bid_state.get("reliability_bid"),
-        }
     }
 
 
@@ -850,6 +864,7 @@ async def list_jobs(db: AsyncSession = Depends(get_db)):
             "error":               j.error,
             "retry_count":         j.retry_count or 0,
             "diagnosis":           j.diagnosis,
+            "scheduled_for":       j.scheduled_for.isoformat() if j.scheduled_for else None,
         }
         for j in result.scalars().all()
     ]

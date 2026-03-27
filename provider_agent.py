@@ -22,37 +22,39 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 # ---------------------------------------------------------------------------
-# CLI args (override env vars)
+# CLI args
 # ---------------------------------------------------------------------------
 
 parser = argparse.ArgumentParser(description="ResourceX Provider Agent")
-parser.add_argument("--orchestrator", default=None, help="Orchestrator base URL")
-parser.add_argument("--port", type=int, default=None, help="Port for this agent")
-parser.add_argument("--name", default=None, help="Provider name")
-parser.add_argument("--price", type=float, default=None, help="Price per hour")
-parser.add_argument("--tasks", default=None, help="Comma-separated supported tasks")
-parser.add_argument("--lat", type=float, default=None, help="Latitude")
-parser.add_argument("--lon", type=float, default=None, help="Longitude")
+parser.add_argument("--orchestrator", default=None)
+parser.add_argument("--port",  type=int,   default=None)
+parser.add_argument("--name",  default=None)
+parser.add_argument("--price", type=float, default=None)
+parser.add_argument("--tasks", default=None)
+parser.add_argument("--lat",   type=float, default=None)
+parser.add_argument("--lon",   type=float, default=None)
 args = parser.parse_args()
 
 # ---------------------------------------------------------------------------
-# Config — CLI args take priority over env vars
+# Config
 # ---------------------------------------------------------------------------
 
-ORCHESTRATOR_URL   = args.orchestrator or os.environ.get("ORCHESTRATOR_URL", "http://127.0.0.1:8000")
-PROVIDER_NAME      = args.name         or os.environ.get("PROVIDER_NAME", platform.node())
-PROVIDER_PRICE     = args.price        or float(os.environ.get("PROVIDER_PRICE", "1.50"))
-SUPPORTED_TASKS    = args.tasks        or os.environ.get("SUPPORTED_TASKS", "AI Training,Data Processing")
-LATITUDE           = args.lat          or float(os.environ.get("LATITUDE", "0.0"))
-LONGITUDE          = args.lon          or float(os.environ.get("LONGITUDE", "0.0"))
-AGENT_PORT         = args.port         or int(os.environ.get("AGENT_PORT", "8001"))
-HEARTBEAT_INTERVAL = 10  # seconds
+ORCHESTRATOR_URL    = args.orchestrator or os.environ.get("ORCHESTRATOR_URL", "http://127.0.0.1:8000")
+PROVIDER_NAME       = args.name         or os.environ.get("PROVIDER_NAME", platform.node())
+PROVIDER_PRICE      = args.price        or float(os.environ.get("PROVIDER_PRICE", "1.50"))
+SUPPORTED_TASKS     = args.tasks        or os.environ.get("SUPPORTED_TASKS", "AI Training,Data Processing")
+LATITUDE            = args.lat          or float(os.environ.get("LATITUDE", "0.0"))
+LONGITUDE           = args.lon          or float(os.environ.get("LONGITUDE", "0.0"))
+AGENT_PORT          = args.port         or int(os.environ.get("AGENT_PORT", "8001"))
+HEARTBEAT_INTERVAL  = 10
+PRICING_INTERVAL    = 30
+BASE_PRICE          = PROVIDER_PRICE    # original price — dynamic pricing adjusts around this
 
 # ---------------------------------------------------------------------------
 # Shared state
 # ---------------------------------------------------------------------------
 
-provider_id_holder: list = []  # filled after registration
+provider_id_holder: list = []
 
 # ---------------------------------------------------------------------------
 # Hardware detection
@@ -120,8 +122,7 @@ async def register_with_orchestrator() -> None:
         provider_id_holder.append(data["id"])
         print(f"[agent] Registered as Provider ID {data['id']} ({data.get('action', 'ok')})")
         print(f"[agent] Specs: {specs}")
-        print(f"[agent] Orchestrator: {ORCHESTRATOR_URL}")
-        print(f"[agent] Listening on port: {AGENT_PORT}")
+        print(f"[agent] Orchestrator: {ORCHESTRATOR_URL} | Port: {AGENT_PORT}")
 
 
 # ---------------------------------------------------------------------------
@@ -129,11 +130,10 @@ async def register_with_orchestrator() -> None:
 # ---------------------------------------------------------------------------
 
 async def heartbeat_loop() -> None:
-    await asyncio.sleep(5)  # wait for registration
+    await asyncio.sleep(5)
 
     while True:
         if provider_id_holder:
-            provider_id = provider_id_holder[0]
             try:
                 stats = {
                     "cpu_usage":     psutil.cpu_percent(interval=1),
@@ -142,7 +142,7 @@ async def heartbeat_loop() -> None:
                 }
                 async with httpx.AsyncClient(timeout=5) as client:
                     await client.post(
-                        f"{ORCHESTRATOR_URL}/providers/{provider_id}/heartbeat",
+                        f"{ORCHESTRATOR_URL}/providers/{provider_id_holder[0]}/heartbeat",
                         json=stats,
                     )
                 print(f"[agent] Heartbeat — CPU {stats['cpu_usage']}% | "
@@ -155,18 +155,60 @@ async def heartbeat_loop() -> None:
 
 
 # ---------------------------------------------------------------------------
+# Dynamic pricing loop — adjusts price based on current utilization
+# ---------------------------------------------------------------------------
+
+async def dynamic_pricing_loop() -> None:
+    """
+    High demand  (CPU > 70%) → price × 1.2   (charge more when busy)
+    Normal       (30-70%)    → BASE_PRICE     (standard rate)
+    Low demand   (CPU < 30%) → price × 0.9   (discount to attract jobs)
+    """
+    await asyncio.sleep(15)  # wait for registration
+
+    while True:
+        if provider_id_holder:
+            cpu = psutil.cpu_percent(interval=1)
+            mem = psutil.virtual_memory().percent
+
+            if cpu > 70 or mem > 70:
+                new_price = round(BASE_PRICE * 1.2, 2)
+                reason    = f"high demand (CPU {cpu:.0f}%)"
+            elif cpu < 30 and mem < 40:
+                new_price = round(BASE_PRICE * 0.9, 2)
+                reason    = f"low demand (CPU {cpu:.0f}%)"
+            else:
+                new_price = BASE_PRICE
+                reason    = f"normal load (CPU {cpu:.0f}%)"
+
+            try:
+                async with httpx.AsyncClient(timeout=5) as client:
+                    await client.post(
+                        f"{ORCHESTRATOR_URL}/providers/{provider_id_holder[0]}/price",
+                        json={"price": new_price},
+                    )
+                print(f"[agent] Dynamic pricing: ${new_price}/hr — {reason}")
+            except Exception as e:
+                print(f"[agent] Dynamic pricing update failed: {e}")
+
+        await asyncio.sleep(PRICING_INTERVAL)
+
+
+# ---------------------------------------------------------------------------
 # App lifecycle
 # ---------------------------------------------------------------------------
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await register_with_orchestrator()
-    task = asyncio.create_task(heartbeat_loop())
+    t1 = asyncio.create_task(heartbeat_loop())
+    t2 = asyncio.create_task(dynamic_pricing_loop())
     yield
-    task.cancel()
+    t1.cancel()
+    t2.cancel()
 
 
-# IMPORTANT: app must be defined BEFORE any @app route decorators
+# IMPORTANT: app must be defined BEFORE route decorators
 app = FastAPI(title="ResourceX Provider Agent", lifespan=lifespan)
 
 
@@ -188,15 +230,11 @@ async def execute_script(req: ExecuteRequest):
     def _run():
         return subprocess.run(
             [sys.executable, "-c", req.script],
-            capture_output=True,
-            text=True,
-            timeout=req.timeout,
+            capture_output=True, text=True, timeout=req.timeout,
         )
 
     try:
         result = await loop.run_in_executor(None, _run)
-
-        # stdout/stderr must match JobResultSchema fields in main.py
         payload = {
             "job_id":       req.job_id,
             "success":      result.returncode == 0,
@@ -208,7 +246,6 @@ async def execute_script(req: ExecuteRequest):
         }
         print(f"[agent] Job {req.job_id} done — returncode={result.returncode}")
 
-        # Report result back to orchestrator
         async with httpx.AsyncClient(timeout=10) as client:
             await client.post(
                 f"{ORCHESTRATOR_URL}/jobs/{req.job_id}/result",
@@ -227,6 +264,7 @@ async def execute_script(req: ExecuteRequest):
             "stdout": "", "stderr": str(e),
         })
 
+
 class BidRequest(BaseModel):
     job_id:        int
     task_type:     str
@@ -237,19 +275,35 @@ class BidRequest(BaseModel):
 @app.post("/bid")
 async def evaluate_bid(req: BidRequest):
     """
-    Orchestrator calls this before assigning a job.
-    SellerAgent evaluates the job from the provider's perspective.
+    SellerAgent evaluates incoming job.
+    Also handles auto-scheduling when CPU is high but not overloaded.
     """
     from agents import evaluate_job_as_seller
 
+    cpu_usage = psutil.cpu_percent(interval=0.5)
+    mem_usage = psutil.virtual_memory().percent
+
+    # Auto-scheduling: busy but not fully overloaded
+    if 70 < cpu_usage <= 85:
+        wait_minutes = max(5, int((cpu_usage - 70) * 1.5))
+        print(f"[agent] SellerAgent Job {req.job_id} → SCHEDULE in {wait_minutes}m "
+              f"(CPU {cpu_usage:.0f}%)")
+        return {
+            "accept":        False,
+            "schedule":      True,
+            "wait_minutes":  wait_minutes,
+            "reason":        f"High load ({cpu_usage:.0f}% CPU) — available in ~{wait_minutes} min",
+            "counter_price": None,
+        }
+
     provider_stats = {
         "gpu_spec":        detect_gpu_spec(),
-        "cpu_usage":       psutil.cpu_percent(interval=0.5),
-        "memory_usage":    psutil.virtual_memory().percent,
+        "cpu_usage":       cpu_usage,
+        "memory_usage":    mem_usage,
         "storage_usage":   psutil.disk_usage("/").percent,
         "supported_tasks": SUPPORTED_TASKS,
         "price":           PROVIDER_PRICE,
-        "credits":         0,  # local agent doesn't track credits
+        "credits":         0,
     }
 
     decision = evaluate_job_as_seller(
@@ -257,14 +311,13 @@ async def evaluate_bid(req: BidRequest):
         script_preview=req.script or "",
         offered_price=req.offered_price,
         provider_stats=provider_stats,
-        job_history=[],  # provider agent has no history — orchestrator passes context
+        job_history=[],
     )
 
-    print(
-        f"[agent] SellerAgent Job {req.job_id} → "
-        f"{'ACCEPT' if decision['accept'] else 'REJECT'} — {decision['reason']}"
-    )
+    print(f"[agent] SellerAgent Job {req.job_id} → "
+          f"{'ACCEPT' if decision['accept'] else 'REJECT'} — {decision['reason']}")
     return decision
+
 
 @app.get("/health")
 async def health():
