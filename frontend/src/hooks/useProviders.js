@@ -1,27 +1,30 @@
 import { useState, useEffect } from 'react'
 import { getProviders } from '../api'
 
-export function useProviders(interval = 5000) {
+export default function useProviders() {
   const [providers, setProviders] = useState([])
   const [loading, setLoading]     = useState(true)
   const [error, setError]         = useState(null)
 
   useEffect(() => {
-    let cancelled = false
-    const fetch = async () => {
+    let active = true
+
+    async function fetch() {
       try {
-        const { data } = await getProviders()
-        if (!cancelled) { setProviders(data); setError(null) }
-      } catch (err) {
-        if (!cancelled) setError(err.message)
+        const res = await getProviders()
+        const data = res.data
+        if (active) setProviders(Array.isArray(data) ? data : [])
+      } catch (e) {
+        if (active) setError(e)
       } finally {
-        if (!cancelled) setLoading(false)
+        if (active) setLoading(false)
       }
     }
+
     fetch()
-    const id = setInterval(fetch, interval)
-    return () => { cancelled = true; clearInterval(id) }
-  }, [interval])
+    const id = setInterval(fetch, 5000)
+    return () => { active = false; clearInterval(id) }
+  }, [])
 
   return { providers, loading, error }
 }

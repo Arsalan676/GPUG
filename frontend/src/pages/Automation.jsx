@@ -1,178 +1,121 @@
-import { useJobs } from '../hooks/useJobs'
-import { useProviders } from '../hooks/useProviders'
+import { useState, useEffect } from 'react'
+import useProviders from '../hooks/useProviders'
+import useJobs from '../hooks/useJobs'
 import AgentFeed from '../components/AgentFeed'
-import { Clock, CheckCircle, XCircle, Loader2, Zap, Calendar, DollarSign, AlertTriangle } from 'lucide-react'
+import { getSchedule } from '../api'
 
-function MetricPill({ icon: Icon, label, value, color }) {
-  return (
-    <div className="card" style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
-      <div style={{
-        width: 34, height: 34, borderRadius: 8,
-        background: 'var(--surface)',
-        display: 'flex', alignItems: 'center', justifyContent: 'center',
-        color: color ?? 'var(--t1)',
-      }}>
-        <Icon size={15} />
-      </div>
-      <div>
-        <div style={{ fontSize: 10, color: 'var(--t2)', textTransform: 'uppercase', letterSpacing: '0.08em', fontWeight: 600 }}>
-          {label}
-        </div>
-        <div className="mono" style={{ fontSize: 22, fontWeight: 700, color: color ?? 'var(--t1)', lineHeight: 1.2 }}>
-          {value}
-        </div>
-      </div>
-    </div>
-  )
-}
-
-function ScheduleQueue({ jobs }) {
-  const scheduled = jobs
-    .filter(j => j.status === 'scheduled' && j.scheduled_for)
-    .sort((a, b) => new Date(a.scheduled_for) - new Date(b.scheduled_for))
-
-  return (
-    <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-      <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-        <span style={{ fontWeight: 600, fontSize: 13 }}>Schedule Queue</span>
-        {scheduled.length > 0 && (
-          <span className="badge badge-purple">{scheduled.length}</span>
-        )}
-      </div>
-
-      {scheduled.length === 0 ? (
-        <div style={{ color: 'var(--t2)', fontSize: 12, textAlign: 'center', padding: '16px 0' }}>
-          No jobs scheduled.
-        </div>
-      ) : (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-          {scheduled.map(job => {
-            const eta  = new Date(job.scheduled_for) - new Date()
-            const mins = Math.max(0, Math.round(eta / 60000))
-            return (
-              <div key={job.id} style={{
-                display: 'flex', alignItems: 'center', gap: 10,
-                background: 'var(--surface)', borderRadius: 6, padding: '8px 10px',
-              }}>
-                <Calendar size={11} color="var(--purple)" />
-                <span className="mono" style={{ fontSize: 12 }}>job-{job.id}</span>
-                <span style={{ fontSize: 11, color: 'var(--t2)' }}>{job.task_type ?? '—'}</span>
-                <div style={{ marginLeft: 'auto', textAlign: 'right' }}>
-                  <div className="mono" style={{ fontSize: 11, color: 'var(--purple)' }}>
-                    {new Date(job.scheduled_for).toLocaleTimeString()}
-                  </div>
-                  <div style={{ fontSize: 10, color: 'var(--t2)' }}>
-                    {mins === 0 ? 'due now' : `in ${mins}m`}
-                  </div>
-                </div>
-              </div>
-            )
-          })}
-        </div>
-      )}
-    </div>
-  )
-}
-
-function ProviderHealth({ providers }) {
-  return (
-    <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-      <span style={{ fontWeight: 600, fontSize: 13 }}>Provider Health</span>
-      {providers.length === 0 ? (
-        <div style={{ color: 'var(--t2)', fontSize: 12, textAlign: 'center', padding: '16px 0' }}>
-          No providers.
-        </div>
-      ) : (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-          {providers.map(p => {
-            const online    = p.status !== 'offline'
-            const cpuColor  = p.cpu_usage > 80 ? 'var(--red)' : p.cpu_usage > 50 ? 'var(--amber)' : 'var(--mint)'
-            return (
-              <div key={p.id} style={{
-                display: 'flex', alignItems: 'center', gap: 10,
-                background: 'var(--surface)', borderRadius: 6, padding: '8px 10px',
-              }}>
-                <span style={{
-                  width: 7, height: 7, borderRadius: '50%', flexShrink: 0,
-                  background: online ? 'var(--mint)' : 'var(--red)',
-                }} />
-                <span style={{ fontSize: 12, fontWeight: 500, width: 120, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                  {p.name}
-                </span>
-                <div style={{ flex: 1 }}>
-                  <div style={{ height: 3, background: 'var(--border2)', borderRadius: 2, overflow: 'hidden' }}>
-                    <div style={{
-                      height: '100%', borderRadius: 2,
-                      background: cpuColor,
-                      width: `${p.cpu_usage ?? 0}%`,
-                      transition: 'width 0.5s ease',
-                    }} />
-                  </div>
-                </div>
-                <span className="mono" style={{ fontSize: 10, color: 'var(--t2)', width: 32, textAlign: 'right' }}>
-                  {(p.cpu_usage ?? 0).toFixed(0)}%
-                </span>
-                {p.consecutive_failures > 0 && (
-                  <AlertTriangle size={11} color="var(--red)" />
-                )}
-              </div>
-            )
-          })}
-        </div>
-      )}
-    </div>
-  )
+function fmtTime(ts) {
+  if (!ts) return '—'
+  const d = new Date(ts)
+  return isNaN(d) ? '—' : d.toLocaleTimeString()
 }
 
 export default function Automation() {
-  const { jobs }      = useJobs()
   const { providers } = useProviders()
+  const { jobs }      = useJobs()
+  const [schedule, setSchedule] = useState([])
 
-  const counts = {
-    queued:      jobs.filter(j => j.status === 'queued').length,
-    running:     jobs.filter(j => j.status === 'running').length,
-    completed:   jobs.filter(j => j.status === 'completed').length,
-    failed:      jobs.filter(j => j.status === 'failed').length,
-    scheduled:   jobs.filter(j => j.status === 'scheduled').length,
-    negotiating: jobs.filter(j => j.status === 'negotiating').length,
-  }
+  useEffect(() => {
+    let active = true
+    const poll = () => getSchedule().then(r => { if (active) setSchedule(Array.isArray(r.data) ? r.data : []) }).catch(() => {})
+    poll()
+    const id = setInterval(poll, 5000)
+    return () => { active = false; clearInterval(id) }
+  }, [])
+
+  const online    = providers.filter(p => p.status === 'online').length
+  const busy      = providers.filter(p => p.status === 'busy').length
+  const offline   = providers.filter(p => p.status === 'offline').length
+  const completed = jobs.filter(j => j.status === 'completed').length
+  const failed    = jobs.filter(j => j.status === 'failed').length
+  const running   = jobs.filter(j => j.status === 'running').length
+
+  const metrics = [
+    { label: 'Online Providers',  value: online,   color: 'var(--mint)' },
+    { label: 'Busy Providers',    value: busy,      color: 'var(--amber)' },
+    { label: 'Offline Providers', value: offline,   color: 'var(--red)' },
+    { label: 'Jobs Running',      value: running,   color: 'var(--blue)' },
+    { label: 'Jobs Completed',    value: completed, color: 'var(--mint)' },
+    { label: 'Jobs Failed',       value: failed,    color: 'var(--red)' },
+  ]
 
   return (
-    <div className="page" style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
-
-      {/* Metrics */}
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(6, 1fr)', gap: 10 }}>
-        <MetricPill icon={Clock}       label="Queued"      value={counts.queued}      color="var(--t2)"    />
-        <MetricPill icon={Loader2}     label="Running"     value={counts.running}     color="var(--blue)"  />
-        <MetricPill icon={CheckCircle} label="Completed"   value={counts.completed}   color="var(--mint)"  />
-        <MetricPill icon={XCircle}     label="Failed"      value={counts.failed}      color="var(--red)"   />
-        <MetricPill icon={Calendar}    label="Scheduled"   value={counts.scheduled}   color="var(--purple)"/>
-        <MetricPill icon={DollarSign}  label="Negotiating" value={counts.negotiating} color="var(--amber)" />
+    <div className="page">
+      <div style={{ marginBottom: 28 }}>
+        <h1>Automation</h1>
+        <p style={{ marginTop: 6 }}>Live agent activity, scheduled jobs, and provider health</p>
       </div>
 
-      {/* Main */}
-      <div style={{ display: 'grid', gridTemplateColumns: '1fr 320px', gap: 16, flex: 1, minHeight: 0 }}>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))', gap: 16, marginBottom: 32 }}>
+        {metrics.map(m => (
+          <div key={m.label} className="card" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+            <div className="label">{m.label}</div>
+            <div className="stat-value" style={{ color: m.color, fontSize: '2rem' }}>{m.value}</div>
+          </div>
+        ))}
+      </div>
 
-        {/* Feed */}
-        <div className="card" style={{ display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 12, flexShrink: 0 }}>
-            <span style={{ fontWeight: 600, fontSize: 13 }}>Agent Activity</span>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
-              <span className="pulse" style={{ width: 6, height: 6, borderRadius: '50%', background: 'var(--mint)', display: 'block' }} />
-              <span style={{ fontSize: 10, color: 'var(--t2)', fontFamily: 'var(--mono)', textTransform: 'uppercase', letterSpacing: '0.1em' }}>live</span>
+      <div style={{ display: 'grid', gridTemplateColumns: '1fr 360px', gap: 22 }}>
+        <div className="card" style={{ padding: 0, overflow: 'hidden' }}>
+          <div style={{ padding: '18px 24px', borderBottom: '1px solid var(--border)', display: 'flex', alignItems: 'center', gap: 10 }}>
+            <span style={{ width: 9, height: 9, borderRadius: '50%', background: 'var(--mint)', display: 'inline-block' }} className="pulse" />
+            <h3>Agent Feed</h3>
+          </div>
+          <div style={{ overflowY: 'auto', maxHeight: 520, padding: '8px 0' }}>
+            <AgentFeed maxItems={80} />
+          </div>
+        </div>
+
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
+          <div className="card" style={{ padding: 0, overflow: 'hidden' }}>
+            <div style={{ padding: '18px 24px', borderBottom: '1px solid var(--border)' }}>
+              <h3>Scheduled Queue</h3>
+            </div>
+            <div style={{ overflowY: 'auto', maxHeight: 220 }}>
+              {schedule.length === 0
+                ? <div style={{ padding: '18px 24px', color: 'var(--t3)', fontSize: '0.9rem' }}>Queue is empty</div>
+                : schedule.map((item, i) => (
+                  <div key={i} style={{ padding: '12px 22px', borderBottom: '1px solid var(--border)44', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <div>
+                      <div style={{ fontSize: '0.9rem', color: 'var(--t1)', fontWeight: 500 }}>{item.task_type}</div>
+                      <div style={{ fontSize: '0.8rem', color: 'var(--t3)', marginTop: 2 }}>{fmtTime(item.scheduled_at)}</div>
+                    </div>
+                    <span className={`badge ${item.status === 'pending' ? 'badge-amber' : 'badge-gray'}`}>{item.status}</span>
+                  </div>
+                ))
+              }
             </div>
           </div>
-          <div style={{ flex: 1, overflow: 'hidden' }}>
-            <AgentFeed jobs={jobs} />
+
+          <div className="card" style={{ padding: 0, overflow: 'hidden' }}>
+            <div style={{ padding: '18px 24px', borderBottom: '1px solid var(--border)' }}>
+              <h3>Provider Health</h3>
+            </div>
+            <div style={{ overflowY: 'auto', maxHeight: 260 }}>
+              {providers.length === 0
+                ? <div style={{ padding: '18px 24px', color: 'var(--t3)', fontSize: '0.9rem' }}>No providers</div>
+                : providers.map(p => {
+                  const statusColor = p.status === 'online' ? 'var(--mint)' : p.status === 'busy' ? 'var(--amber)' : 'var(--red)'
+                  return (
+                    <div key={p.id} style={{ padding: '12px 22px', borderBottom: '1px solid var(--border)44', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                        <span style={{ width: 9, height: 9, borderRadius: '50%', background: statusColor, display: 'inline-block', flexShrink: 0 }} />
+                        <div>
+                          <div style={{ fontSize: '0.9rem', color: 'var(--t1)', fontWeight: 500 }}>{p.name}</div>
+                          <div style={{ fontSize: '0.8rem', color: 'var(--t3)', marginTop: 1 }}>{p.gpu_spec}</div>
+                        </div>
+                      </div>
+                      <div style={{ textAlign: 'right' }}>
+                        <div style={{ fontSize: '0.85rem', color: statusColor, fontWeight: 600, textTransform: 'capitalize' }}>{p.status}</div>
+                        <div style={{ fontSize: '0.78rem', color: 'var(--t3)', marginTop: 1 }}>GPU {p.gpu_util?.toFixed(0) || 0}%</div>
+                      </div>
+                    </div>
+                  )
+                })
+              }
+            </div>
           </div>
         </div>
-
-        {/* Right column */}
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 12, overflowY: 'auto' }}>
-          <ScheduleQueue jobs={jobs} />
-          <ProviderHealth providers={providers} />
-        </div>
-
       </div>
     </div>
   )

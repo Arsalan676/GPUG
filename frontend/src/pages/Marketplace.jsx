@@ -1,86 +1,94 @@
 import { useState } from 'react'
-import { useProviders } from '../hooks/useProviders'
-import { useJobs } from '../hooks/useJobs'
-import { createJob } from '../api'
-import MapView from '../components/MapView'
+import useProviders from '../hooks/useProviders'
 import ProviderCard from '../components/ProviderCard'
-import { X, Upload, Loader2 } from 'lucide-react'
+import MapView from '../components/MapView'
+import { createJob, triggerVastaiSync } from '../api'
+
+const TASK_TYPES = ['llm_inference', 'image_generation', 'training', 'fine_tuning', 'embedding']
 
 function JobModal({ provider, onClose }) {
-  const [script, setScript]   = useState('')
-  const [budget, setBudget]   = useState('')
+  const [form, setForm]       = useState({ task_type: 'llm_inference', gpu_count: 1, max_price_per_hour: provider?.price || 1, priority: 'normal', payload: '' })
+  const [status, setStatus]   = useState(null)
   const [loading, setLoading] = useState(false)
-  const [error, setError]     = useState(null)
-  const [done, setDone]       = useState(false)
 
-  const submit = async () => {
-    if (!script.trim()) return
-    setLoading(true); setError(null)
+  async function submit(e) {
+    e.preventDefault()
+    setLoading(true)
+    setStatus(null)
     try {
-      await createJob({ script, budget: budget ? parseFloat(budget) : null })
-      setDone(true)
-      setTimeout(onClose, 1200)
-    } catch (e) {
-      setError(e.response?.data?.detail ?? e.message)
+      await createJob({
+        ...form,
+        preferred_provider:  provider?.id,
+        gpu_count:           Number(form.gpu_count),
+        max_price_per_hour:  Number(form.max_price_per_hour),
+      })
+      setStatus({ ok: true, msg: 'Job submitted — agents are bidding now.' })
+      setTimeout(onClose, 2200)
+    } catch {
+      setStatus({ ok: false, msg: 'Submission failed.' })
     } finally {
       setLoading(false)
     }
   }
 
+  function set(k, v) { setForm(f => ({ ...f, [k]: v })) }
+
+  const isVastai = (provider?.name || '').startsWith('VastAI-')
+
   return (
-    <div className="overlay" style={{ zIndex: 1000 }}>
-      <div className="modal">
-        <div className="modal-header">
+    <div className="overlay" onClick={onClose}>
+      <div className="modal" onClick={e => e.stopPropagation()}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 24 }}>
+          <h2>Submit Job</h2>
+          <button className="btn btn-ghost btn-sm" onClick={onClose}>✕</button>
+        </div>
+
+        {provider && (
+          <div className={`alert ${isVastai ? 'alert-info' : 'alert-success'}`} style={{ marginBottom: 20 }}>
+            {isVastai ? 'Vast.ai Market — ' : 'Local — '}
+            <strong>{provider.name}</strong> — {provider.gpu_spec} @ ${provider.price}/hr
+          </div>
+        )}
+
+        <form onSubmit={submit} style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
           <div>
-            <div style={{ fontWeight: 600, fontSize: 14, marginBottom: 2 }}>Submit Job</div>
-            <div style={{ fontSize: 12, color: 'var(--t2)' }}>
-              Target: <span style={{ color: 'var(--mint)' }}>{provider.name}</span>
-              {' · '}${provider.price?.toFixed(4)}/hr
+            <label>Task Type</label>
+            <select className="input" value={form.task_type} onChange={e => set('task_type', e.target.value)}>
+              {TASK_TYPES.map(t => <option key={t} value={t}>{t}</option>)}
+            </select>
+          </div>
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 16 }}>
+            <div>
+              <label>GPU Count</label>
+              <input className="input" type="number" min={1} max={16} value={form.gpu_count} onChange={e => set('gpu_count', e.target.value)} />
+            </div>
+            <div>
+              <label>Max $/hr</label>
+              <input className="input" type="number" min={0.1} step={0.1} value={form.max_price_per_hour} onChange={e => set('max_price_per_hour', e.target.value)} />
             </div>
           </div>
-          <button className="btn btn-ghost" style={{ padding: '4px 8px' }} onClick={onClose}>
-            <X size={15} />
-          </button>
-        </div>
-
-        <div className="modal-body" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
           <div>
-            <label className="label">Script</label>
-            <textarea
-              className="textarea"
-              rows={9}
-              value={script}
-              onChange={e => setScript(e.target.value)}
-              placeholder={"print('hello from ResourceX')"}
-            />
+            <label>Priority</label>
+            <select className="input" value={form.priority} onChange={e => set('priority', e.target.value)}>
+              <option value="low">Low</option>
+              <option value="normal">Normal</option>
+              <option value="high">High</option>
+            </select>
           </div>
           <div>
-            <label className="label">Budget (optional)</label>
-            <input
-              type="number"
-              className="input"
-              value={budget}
-              onChange={e => setBudget(e.target.value)}
-              placeholder="0.10"
-              step="0.01"
-              min="0"
-            />
+            <label>Payload (optional JSON)</label>
+            <textarea className="textarea" placeholder='{"prompt": "Hello world"}' value={form.payload} onChange={e => set('payload', e.target.value)} />
           </div>
-          {error && <div className="alert alert-error">{error}</div>}
-          {done  && <div className="alert alert-success">Job submitted — agents are processing.</div>}
-        </div>
 
-        <div className="modal-footer">
-          <button className="btn btn-ghost" onClick={onClose}>Cancel</button>
-          <button
-            className="btn btn-primary"
-            onClick={submit}
-            disabled={loading || !script.trim() || done}
-          >
-            {loading ? <Loader2 size={13} className="spin" /> : <Upload size={13} />}
-            {loading ? 'Submitting…' : 'Submit Job'}
-          </button>
-        </div>
+          {status && <div className={`alert ${status.ok ? 'alert-success' : 'alert-error'}`}>{status.msg}</div>}
+
+          <div style={{ display: 'flex', gap: 12, justifyContent: 'flex-end', marginTop: 4 }}>
+            <button type="button" className="btn btn-ghost" onClick={onClose}>Cancel</button>
+            <button type="submit" className="btn btn-primary" disabled={loading}>
+              {loading ? 'Submitting…' : 'Submit Job'}
+            </button>
+          </div>
+        </form>
       </div>
     </div>
   )
@@ -88,50 +96,133 @@ function JobModal({ provider, onClose }) {
 
 export default function Marketplace() {
   const { providers, loading } = useProviders()
-  const { jobs }               = useJobs()
-  const [modal, setModal]      = useState(null)
+  const [selected, setSelected]     = useState(null)
+  const [view, setView]             = useState('grid')
+  const [search, setSearch]         = useState('')
+  const [sourceFilter, setSource]   = useState('all')
+  const [syncing, setSyncing]       = useState(false)
+  const [syncMsg, setSyncMsg]       = useState(null)
 
-  const available  = providers.filter(p => p.status === 'available').length
-  const running    = jobs.filter(j => j.status === 'running').length
+  const local  = providers.filter(p => !p.name?.startsWith('VastAI-'))
+  const vastai = providers.filter(p =>  p.name?.startsWith('VastAI-'))
+
+  const bySource = sourceFilter === 'local'
+    ? local
+    : sourceFilter === 'vastai'
+    ? vastai
+    : providers
+
+  const filtered = bySource.filter(p => {
+    const q = search.toLowerCase()
+    return !q
+      || (p.name        || '').toLowerCase().includes(q)
+      || (p.gpu_spec    || '').toLowerCase().includes(q)
+      || (p.location    || '').toLowerCase().includes(q)
+  })
+
+  async function syncMarket() {
+    setSyncing(true)
+    setSyncMsg(null)
+    try {
+      const r = await triggerVastaiSync()
+      setSyncMsg(`+${r.data.added} new, ${r.data.updated} updated from Vast.ai market`)
+    } catch {
+      setSyncMsg('Sync failed — check backend logs')
+    } finally {
+      setSyncing(false)
+    }
+  }
 
   return (
-    <div style={{ display: 'flex', height: 'calc(100vh - 52px)', overflow: 'hidden' }}>
-      {/* Sidebar */}
-      <div style={{
-        width: 300, flexShrink: 0,
-        display: 'flex', flexDirection: 'column',
-        borderRight: '1px solid var(--border)',
-        background: 'var(--surface)',
-        overflow: 'hidden',
-      }}>
-        <div style={{ padding: '16px', borderBottom: '1px solid var(--border)', flexShrink: 0 }}>
-          <div style={{ fontWeight: 600, fontSize: 13, marginBottom: 2 }}>Providers</div>
-          <div style={{ fontSize: 12, color: 'var(--t2)' }}>
-            {available} available · {running} jobs running
+    <div style={{ display: 'flex', height: 'calc(100vh - 64px)' }}>
+      <div style={{ width: 340, flexShrink: 0, borderRight: '1px solid var(--border)', display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
+        <div style={{ padding: '20px 20px 14px', borderBottom: '1px solid var(--border)' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14 }}>
+            <h2>
+              Providers
+              <span style={{ color: 'var(--t3)', fontWeight: 400, fontSize: '1rem', marginLeft: 8 }}>
+                ({filtered.length})
+              </span>
+            </h2>
+            <button
+              className="btn btn-sm"
+              style={{ borderColor: 'var(--purple)', color: 'var(--purple)', fontSize: '0.78rem' }}
+              onClick={syncMarket}
+              disabled={syncing}
+            >
+              {syncing ? 'Syncing…' : '⟳ Sync Market'}
+            </button>
+          </div>
+
+          {syncMsg && (
+            <div className="alert alert-info" style={{ marginBottom: 12, fontSize: '0.82rem', padding: '8px 12px' }}>
+              {syncMsg}
+            </div>
+          )}
+
+          <input
+            className="input"
+            placeholder="Search GPU, location…"
+            value={search}
+            onChange={e => setSearch(e.target.value)}
+            style={{ marginBottom: 12 }}
+          />
+
+          <div style={{ display: 'flex', gap: 6, marginBottom: 10 }}>
+            {[
+              { key: 'all',    label: `All (${providers.length})` },
+              { key: 'local',  label: `Local (${local.length})` },
+              { key: 'vastai', label: `Vast.ai (${vastai.length})` },
+            ].map(({ key, label }) => (
+              <button
+                key={key}
+                className={`btn btn-sm ${sourceFilter === key ? 'btn-primary' : 'btn-ghost'}`}
+                style={sourceFilter === key && key === 'vastai' ? { background: 'var(--purple)', borderColor: 'var(--purple)' } : {}}
+                onClick={() => setSource(key)}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+
+          <div style={{ display: 'flex', gap: 6 }}>
+            <button className={`btn btn-sm ${view === 'grid' ? 'btn-primary' : 'btn-ghost'}`} onClick={() => setView('grid')}>Grid</button>
+            <button className={`btn btn-sm ${view === 'map'  ? 'btn-primary' : 'btn-ghost'}`} onClick={() => setView('map')}>Map</button>
           </div>
         </div>
 
-        <div style={{ flex: 1, overflowY: 'auto', padding: 12, display: 'flex', flexDirection: 'column', gap: 10 }}>
-          {loading && [...Array(3)].map((_, i) => (
-            <div key={i} style={{ height: 180, background: 'var(--card)', borderRadius: 10, opacity: 0.5 }} />
-          ))}
-          {!loading && providers.map(p => (
-            <ProviderCard key={p.id} provider={p} onClick={setModal} />
-          ))}
-          {!loading && providers.length === 0 && (
-            <div style={{ color: 'var(--t2)', fontSize: 13, textAlign: 'center', paddingTop: 40 }}>
-              No providers registered yet.
+        <div style={{ overflowY: 'auto', padding: 16, display: 'flex', flexDirection: 'column', gap: 14, flex: 1 }}>
+          {loading && <div style={{ color: 'var(--t3)', padding: 16 }}>Loading…</div>}
+          {!loading && filtered.length === 0 && (
+            <div style={{ color: 'var(--t3)', padding: 16 }}>
+              {sourceFilter === 'vastai' && vastai.length === 0
+                ? 'No Vast.ai providers yet — click Sync Market'
+                : 'No providers found'}
             </div>
           )}
+          {filtered.map(p => <ProviderCard key={p.id} provider={p} onSelect={setSelected} />)}
         </div>
       </div>
 
-      {/* Map */}
-      <div style={{ flex: 1, padding: 16 }}>
-        <MapView providers={providers} onSelect={setModal} />
+      <div style={{ flex: 1, position: 'relative', overflow: 'hidden' }}>
+        {view === 'map'
+          ? <MapView providers={filtered} onSelect={setSelected} />
+          : (
+            <div style={{ padding: 28, overflowY: 'auto', height: '100%' }}>
+              {vastai.length > 0 && sourceFilter !== 'local' && (
+                <div className="alert alert-info" style={{ marginBottom: 22, fontSize: '0.9rem' }}>
+                  <strong>{vastai.length} live Vast.ai nodes</strong> are participating in auctions — prices update every 5 minutes from the real market.
+                </div>
+              )}
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(280px, 1fr))', gap: 18 }}>
+                {filtered.map(p => <ProviderCard key={p.id} provider={p} onSelect={setSelected} />)}
+              </div>
+            </div>
+          )
+        }
       </div>
 
-      {modal && <JobModal provider={modal} onClose={() => setModal(null)} />}
+      {selected && <JobModal provider={selected} onClose={() => setSelected(null)} />}
     </div>
   )
 }

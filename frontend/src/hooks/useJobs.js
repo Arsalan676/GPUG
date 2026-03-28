@@ -1,27 +1,30 @@
 import { useState, useEffect } from 'react'
 import { getJobs } from '../api'
 
-export function useJobs(interval = 3000) {
+export default function useJobs() {
   const [jobs, setJobs]       = useState([])
   const [loading, setLoading] = useState(true)
   const [error, setError]     = useState(null)
 
   useEffect(() => {
-    let cancelled = false
-    const fetch = async () => {
+    let active = true
+
+    async function fetch() {
       try {
-        const { data } = await getJobs()
-        if (!cancelled) { setJobs(data); setError(null) }
-      } catch (err) {
-        if (!cancelled) setError(err.message)
+        const res = await getJobs()
+        const data = res.data
+        if (active) setJobs(Array.isArray(data) ? data : [])
+      } catch (e) {
+        if (active) setError(e)
       } finally {
-        if (!cancelled) setLoading(false)
+        if (active) setLoading(false)
       }
     }
+
     fetch()
-    const id = setInterval(fetch, interval)
-    return () => { cancelled = true; clearInterval(id) }
-  }, [interval])
+    const id = setInterval(fetch, 3000)
+    return () => { active = false; clearInterval(id) }
+  }, [])
 
   return { jobs, loading, error }
 }

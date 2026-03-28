@@ -1,69 +1,57 @@
 import { useState, useEffect } from 'react'
-import { getJobBid } from '../api'
-import { Zap, DollarSign, ShieldCheck, Gavel } from 'lucide-react'
-
-const agents = [
-  { key: 'speed',       label: 'Speed Agent',       icon: Zap,         color: 'var(--blue)'   },
-  { key: 'cost',        label: 'Cost Agent',        icon: DollarSign,  color: 'var(--mint)'   },
-  { key: 'reliability', label: 'Reliability Agent', icon: ShieldCheck, color: 'var(--purple)'  },
-  { key: 'arbiter',     label: 'Arbiter',           icon: Gavel,       color: 'var(--amber)'  },
-]
+import { getJobBids } from '../api'
 
 export default function BidPanel({ jobId }) {
-  const [bid, setBid]         = useState(null)
-  const [loading, setLoading] = useState(true)
+  const [bids, setBids] = useState(null)
+  const [err, setErr]   = useState(null)
 
   useEffect(() => {
     if (!jobId) return
-    setLoading(true)
-    getJobBid(jobId)
-      .then(({ data }) => setBid(data))
-      .catch(() => setBid(null))
-      .finally(() => setLoading(false))
+    getJobBids(jobId)
+      .then(r => setBids(r.data))
+      .catch(() => setErr('Could not load bids'))
   }, [jobId])
 
-  if (loading) return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-      {agents.map(a => (
-        <div key={a.key} style={{ height: 64, background: 'var(--surface)', borderRadius: 8, opacity: 0.6 }} />
-      ))}
-    </div>
-  )
+  if (!jobId) return <div style={{ color: 'var(--t3)', padding: 24 }}>Select a job to see bids</div>
+  if (err)    return <div className="alert alert-error">{err}</div>
+  if (!bids)  return <div style={{ color: 'var(--t3)', padding: 24 }}>Loading bids…</div>
 
-  if (!bid) return (
-    <div style={{ color: 'var(--t2)', fontSize: 13, textAlign: 'center', padding: 24 }}>
-      No bid data available for this job.
-    </div>
-  )
+  const agents = [
+    { key: 'speed',       label: 'Speed Agent',       color: 'var(--blue)' },
+    { key: 'cost',        label: 'Cost Agent',        color: 'var(--mint)' },
+    { key: 'reliability', label: 'Reliability Agent', color: 'var(--purple)' },
+    { key: 'arbiter',     label: 'Arbiter',           color: 'var(--amber)' },
+  ]
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-      {agents.map(({ key, label, icon: Icon, color }) => {
-        const entry  = bid[key]
-        const pick   = entry?.provider_id
-        const reason = entry?.reason
-
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+      <h3 style={{ marginBottom: 4 }}>Bid Transparency</h3>
+      {agents.map(({ key, label, color }) => {
+        const pick = bids[key]
+        if (!pick) return null
         return (
-          <div key={key} style={{
-            background: 'var(--surface)',
-            border: '1px solid var(--border)',
-            borderRadius: 8,
-            padding: '12px 14px',
-          }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: reason ? 6 : 0 }}>
-              <Icon size={13} color={color} />
-              <span style={{ fontSize: 11, fontWeight: 600, color, textTransform: 'uppercase', letterSpacing: '0.06em' }}>
-                {label}
-              </span>
-              {pick != null && (
-                <span className="badge badge-blue mono" style={{ marginLeft: 'auto', fontSize: 10 }}>
-                  Provider #{pick}
-                </span>
+          <div key={key} className="card" style={{ borderLeft: `3px solid ${color}`, padding: '16px 20px' }}>
+            <div style={{ fontWeight: 600, fontSize: '0.92rem', color, marginBottom: 8 }}>{label}</div>
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '6px 20px', fontSize: '0.9rem' }}>
+              {pick.provider_id && (
+                <>
+                  <span style={{ color: 'var(--t3)' }}>Provider</span>
+                  <span style={{ color: 'var(--t1)', fontWeight: 500 }}>{pick.provider_id}</span>
+                </>
+              )}
+              {pick.reason && (
+                <>
+                  <span style={{ color: 'var(--t3)' }}>Reason</span>
+                  <span style={{ color: 'var(--t2)' }}>{pick.reason}</span>
+                </>
+              )}
+              {pick.score != null && (
+                <>
+                  <span style={{ color: 'var(--t3)' }}>Score</span>
+                  <span style={{ color: 'var(--t1)' }}>{Number(pick.score).toFixed(3)}</span>
+                </>
               )}
             </div>
-            {reason && (
-              <p style={{ fontSize: 12, color: 'var(--t2)', lineHeight: 1.5 }}>{reason}</p>
-            )}
           </div>
         )
       })}

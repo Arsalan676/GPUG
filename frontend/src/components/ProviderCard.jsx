@@ -1,72 +1,104 @@
 import GaugeDonut from './GaugeDonut'
-import { MapPin, Zap } from 'lucide-react'
 
-const statusBadge = {
-  available: 'badge badge-green',
-  busy:      'badge badge-yellow',
-  offline:   'badge badge-red',
+function isVastai(name) {
+  return (name || '').startsWith('VastAI-')
 }
 
-function tasks(raw) {
-  if (!raw) return []
-  return Array.isArray(raw) ? raw : raw.split(',').map(t => t.trim()).filter(Boolean)
+function displayName(name) {
+  if (isVastai(name)) {
+    const id = name.replace('VastAI-', '')
+    return { title: `Node #${id}`, sub: 'Vast.ai Market' }
+  }
+  return { title: name, sub: 'Local Node' }
 }
 
-export default function ProviderCard({ provider, onClick }) {
-  const { name, gpu_spec, price, reliability_score, status,
-          cpu_usage, memory_usage, storage_usage, supported_tasks,
-          latitude, longitude } = provider
+export default function ProviderCard({ provider, onSelect }) {
+  const {
+    name, gpu_spec, price = 0, location = '—',
+    cpu_usage = 0, memory_usage = 0, storage_usage = 0,
+    status = 'unknown', supported_tasks = [],
+    reliability_score = 0,
+  } = provider
+
+  const tasks = Array.isArray(supported_tasks)
+    ? supported_tasks
+    : String(supported_tasks).split(',').map(t => t.trim()).filter(Boolean)
+
+  const statusColor = status === 'online' ? 'var(--mint)' : status === 'busy' ? 'var(--amber)' : 'var(--red)'
+  const vastai      = isVastai(name)
+  const { title, sub } = displayName(name)
 
   return (
-    <div
-      className="card card-hover card-accent"
-      onClick={() => onClick?.(provider)}
-      style={{ display: 'flex', flexDirection: 'column', gap: 12 }}
-    >
+    <div className="card card-hover" style={{
+      display: 'flex', flexDirection: 'column', gap: 18,
+      borderLeft: `3px solid ${vastai ? 'var(--purple)' : 'var(--mint)'}`,
+    }}>
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start' }}>
-        <div>
-          <div style={{ fontWeight: 600, fontSize: 13, color: 'var(--t1)', marginBottom: 2 }}>{name}</div>
-          <div className="mono" style={{ fontSize: 11, color: 'var(--t2)' }}>{gpu_spec}</div>
+        <div style={{ flex: 1, minWidth: 0 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            <span style={{ fontWeight: 600, fontSize: '1.05rem', color: 'var(--t1)' }}>{title}</span>
+            {vastai && (
+              <span style={{
+                fontSize: '0.68rem', fontWeight: 700, padding: '2px 7px',
+                borderRadius: 4, background: 'var(--purple)22',
+                color: 'var(--purple)', border: '1px solid var(--purple)44',
+                textTransform: 'uppercase', letterSpacing: '.06em',
+              }}>Live Market</span>
+            )}
+          </div>
+          <div style={{ fontSize: '0.85rem', color: 'var(--t2)', marginTop: 3 }}>{gpu_spec}</div>
+          <div style={{ fontSize: '0.78rem', color: 'var(--t3)', marginTop: 2 }}>{sub}</div>
         </div>
-        <span className={statusBadge[status] ?? 'badge badge-blue'}>{status}</span>
+        <span style={{
+          width: 9, height: 9, borderRadius: '50%', background: statusColor,
+          display: 'inline-block', marginTop: 5, flexShrink: 0,
+          boxShadow: `0 0 6px ${statusColor}`,
+        }} />
       </div>
 
       <div style={{ display: 'flex', justifyContent: 'space-around' }}>
-        <GaugeDonut value={cpu_usage}     label="CPU" />
-        <GaugeDonut value={memory_usage}  label="MEM" />
-        <GaugeDonut value={storage_usage} label="DSK" />
+        <GaugeDonut value={Math.round(cpu_usage)}     label="CPU" />
+        <GaugeDonut value={Math.round(memory_usage)}  label="MEM" />
+        <GaugeDonut value={Math.round(storage_usage)} label="DISK" />
       </div>
 
-      <div className="divider" style={{ margin: '4px 0' }} />
-
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
-          <Zap size={12} color="var(--mint)" />
-          <span className="mono" style={{ fontSize: 13, fontWeight: 600, color: 'var(--mint)' }}>
-            ${price?.toFixed(4)}
-          </span>
-          <span style={{ fontSize: 11, color: 'var(--t2)' }}>/hr</span>
+      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px 16px' }}>
+        <div>
+          <div className="label">Price</div>
+          <div style={{ fontSize: '0.95rem', color: 'var(--mint)', fontWeight: 700, marginTop: 3 }}>${price}/hr</div>
         </div>
-        <span style={{ fontSize: 11, color: 'var(--t2)' }}>
-          <span style={{ color: 'var(--mint)', fontWeight: 600 }}>
-            {((reliability_score ?? 0) * 100).toFixed(0)}%
-          </span> reliable
-        </span>
+        <div>
+          <div className="label">Reliability</div>
+          <div style={{ fontSize: '0.9rem', color: 'var(--t1)', marginTop: 3 }}>{(reliability_score * 100).toFixed(0)}%</div>
+        </div>
+        <div>
+          <div className="label">Status</div>
+          <div style={{ fontSize: '0.9rem', color: statusColor, fontWeight: 600, marginTop: 3, textTransform: 'capitalize' }}>{status}</div>
+        </div>
+        {location && location !== '—' && (
+          <div>
+            <div className="label">Location</div>
+            <div style={{ fontSize: '0.9rem', color: 'var(--t1)', marginTop: 3 }}>{location}</div>
+          </div>
+        )}
       </div>
 
-      {tasks(supported_tasks).length > 0 && (
-        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
-          {tasks(supported_tasks).slice(0, 3).map(t => (
-            <span key={t} className="badge badge-blue" style={{ fontSize: 10 }}>{t}</span>
+      {tasks.length > 0 && (
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+          {tasks.map(t => (
+            <span key={t} className={`badge ${vastai ? 'badge-purple' : 'badge-blue'}`}>{t}</span>
           ))}
         </div>
       )}
 
-      {latitude && longitude && (
-        <div style={{ display: 'flex', alignItems: 'center', gap: 4, color: 'var(--t2)', fontSize: 11 }}>
-          <MapPin size={10} />
-          {latitude.toFixed(2)}, {longitude.toFixed(2)}
-        </div>
+      {onSelect && (
+        <button
+          className="btn btn-primary"
+          style={{ width: '100%', justifyContent: 'center', marginTop: 4 }}
+          onClick={() => onSelect(provider)}
+        >
+          Select Provider
+        </button>
       )}
     </div>
   )
