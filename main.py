@@ -16,6 +16,7 @@ from database import get_db, init_db
 from models import Provider, Job, BiddingResult, JobHistory
 from agents import run_bidding, detect_task_type, diagnose_failure, evaluate_job_as_seller, negotiate_price
 import vastai_sync
+import scoring
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("resourcex")
@@ -28,8 +29,9 @@ OFFLINE_THRESHOLD       = 3
 CPU_OVERLOAD            = 85.0
 MEMORY_OVERLOAD         = 90.0
 MAX_RETRIES             = 3
-SCHEDULE_CHECK_INTERVAL = 60   # seconds between schedule drain checks
-VASTAI_SYNC_INTERVAL = 300
+SCHEDULE_CHECK_INTERVAL = 60
+VASTAI_SYNC_INTERVAL    = 300
+
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -150,14 +152,14 @@ async def _save_job_history(job: Job, outcome: str, reason: str, db: AsyncSessio
 
 async def ping_provider(provider: Provider) -> bool:
     if not provider.ping_url:
-        import random
-        return random.random() > 0.05
+        return True   # Vast.ai + demo providers assumed alive, synced separately
     try:
         async with httpx.AsyncClient(timeout=PING_TIMEOUT) as client:
             resp = await client.get(provider.ping_url)
             return resp.status_code == 200
     except Exception:
         return False
+
 
 
 # ---------------------------------------------------------------------------
@@ -250,6 +252,12 @@ async def _do_migrate(job: Job, db: AsyncSession) -> None:
         d["price"] = eff_price
         accepted_dicts.append(d)
 
+    accepted_dicts = scoring.score_providers(
+        accepted_dicts,
+        pending_jobs=1,
+        online_providers=len(accepted_dicts),
+    )
+
     history   = await _get_job_history(job.task_type, db)
     bid_state = await run_bidding(accepted_dicts, history)
     winner    = bid_state["winner"]
@@ -271,7 +279,7 @@ async def queue_drain_loop():
     from database import AsyncSessionLocal
 
     while True:
-        await asyncio.sleep(5)
+        await asyncio.sleep(30)
         async with AsyncSessionLocal() as db:
             try:
                 result = await db.execute(select(Job).where(Job.status == "pending"))
@@ -293,7 +301,6 @@ async def queue_drain_loop():
                     accepted, rejected, scheduled = await broadcast_for_seller_bids(candidates, job)
 
                     if not accepted:
-                        # Auto-scheduling: some providers are busy but available later
                         if scheduled:
                             max_wait = max(w for _, w in scheduled)
                             job.scheduled_for = (
@@ -308,7 +315,6 @@ async def queue_drain_loop():
                             )
                             continue
 
-                        # NegotiationAgent: all hard-rejected
                         if rejected:
                             log.info("Job %s: all providers rejected — NegotiationAgent starting", job.id)
                             accepted = await _negotiate_with_providers(rejected, job)
@@ -323,6 +329,12 @@ async def queue_drain_loop():
                         d["price"] = eff_price
                         accepted_dicts.append(d)
 
+                    accepted_dicts = scoring.score_providers(
+                        accepted_dicts,
+                        pending_jobs=len(pending_jobs),
+                        online_providers=len(online_providers),
+                    )
+
                     history   = await _get_job_history(job.task_type, db)
                     bid_state = await run_bidding(accepted_dicts, history)
                     winner    = bid_state["winner"]
@@ -331,7 +343,9 @@ async def queue_drain_loop():
                     job.status = "running"
                     await db.commit()
                     await _save_bidding_result(job.id, bid_state, db)
-                    log.info("Job %s assigned → Provider %s", job.id, winner["provider_id"])
+                    log.info("Job %s assigned → Provider %s (score: %s)",
+                             job.id, winner["provider_id"],
+                             next((p.get("composite_score") for p in accepted_dicts if p["id"] == winner["provider_id"]), "n/a"))
 
                     if job.script:
                         await _send_to_provider(job, winner["provider_id"], db)
@@ -341,7 +355,7 @@ async def queue_drain_loop():
 
 
 # ---------------------------------------------------------------------------
-# Automation 4 — Schedule drain loop (re-queues scheduled jobs when ready)
+# Automation 4 — Schedule drain loop
 # ---------------------------------------------------------------------------
 
 async def schedule_drain_loop():
@@ -360,13 +374,62 @@ async def schedule_drain_loop():
                 )
                 jobs = result.scalars().all()
                 for job in jobs:
-                    job.status       = "pending"
+                    job.status        = "pending"
                     job.scheduled_for = None
                     log.info("Job %s re-queued from scheduled state", job.id)
                 if jobs:
                     await db.commit()
             except Exception as exc:
                 log.exception("Schedule drain loop error: %s", exc)
+
+
+# ---------------------------------------------------------------------------
+# Automation 5 — Vast.ai live market sync
+# ---------------------------------------------------------------------------
+
+async def vastai_sync_loop():
+    from database import AsyncSessionLocal
+
+    while True:
+        async with AsyncSessionLocal() as db:
+            try:
+                market_providers = await vastai_sync.fetch_vastai_providers(limit=25)
+                added = 0
+                updated = 0
+                for pdata in market_providers:
+                    result = await db.execute(
+                        select(Provider).where(Provider.name == pdata["name"])
+                    )
+                    existing = result.scalar_one_or_none()
+                    if existing:
+                        existing.price             = pdata["price"]
+                        existing.reliability_score = pdata["reliability_score"]
+                        existing.cpu_usage         = pdata["cpu_usage"]
+                        existing.memory_usage      = pdata["memory_usage"]
+                        existing.status            = pdata["status"]
+                        updated += 1
+                    else:
+                        db.add(Provider(
+                            name                 = pdata["name"],
+                            gpu_spec             = pdata["gpu_spec"],
+                            price                = pdata["price"],
+                            reliability_score    = pdata["reliability_score"],
+                            supported_tasks      = pdata["supported_tasks"],
+                            latitude             = pdata["latitude"],
+                            longitude            = pdata["longitude"],
+                            cpu_usage            = pdata["cpu_usage"],
+                            memory_usage         = pdata["memory_usage"],
+                            storage_usage        = pdata["storage_usage"],
+                            ping_url             = None,
+                            status               = "online",
+                            consecutive_failures = 0,
+                        ))
+                        added += 1
+                await db.commit()
+                log.info("Vast.ai sync: +%d new, %d updated", added, updated)
+            except Exception as exc:
+                log.exception("Vast.ai sync loop error: %s", exc)
+        await asyncio.sleep(VASTAI_SYNC_INTERVAL)
 
 
 # ---------------------------------------------------------------------------
@@ -381,16 +444,16 @@ async def _send_to_provider(job: Job, provider_id: int, db: AsyncSession) -> Non
         provider = pr.scalar_one_or_none()
 
         if not provider or not provider.ping_url:
-            log.warning("Job %s: provider %s has no agent — simulating completion", job.id, provider.name if provider else "unknown")
+            log.warning("Job %s: provider %s has no agent — simulating completion",
+                        job.id, provider.name if provider else "unknown")
             async with AsyncSessionLocal() as sim_db:
                 sim_job = await sim_db.execute(select(Job).where(Job.id == job.id))
                 j = sim_job.scalar_one_or_none()
                 if j:
                     j.status = "completed"
-                    j.result = f"[Simulated] Job executed on {provider.name if provider else 'unknown'}. No real agent attached."
+                    j.result = f"[Simulated] Job executed on {provider.name if provider else 'unknown'}."
                     await sim_db.commit()
             return
-
 
         execute_url = provider.ping_url.replace("/health", "/execute")
         try:
@@ -406,17 +469,12 @@ async def _send_to_provider(job: Job, provider_id: int, db: AsyncSession) -> Non
 
 
 # ---------------------------------------------------------------------------
-# SellerAgent broadcast — returns (accepted, rejected, scheduled)
+# SellerAgent broadcast
 # ---------------------------------------------------------------------------
 
 async def broadcast_for_seller_bids(
     providers: list, job: Job
 ) -> tuple[list, list, list]:
-    """
-    accepted:  [(provider, effective_price)]
-    rejected:  [(provider, rejection_reason)]
-    scheduled: [(provider, wait_minutes)]
-    """
     accepted  = []
     rejected  = []
     scheduled = []
@@ -529,50 +587,6 @@ async def _negotiate_with_providers(rejected: list, job: Job) -> list:
 # ---------------------------------------------------------------------------
 # App lifecycle
 # ---------------------------------------------------------------------------
-async def vastai_sync_loop():
-    from database import AsyncSessionLocal
-
-    while True:
-        async with AsyncSessionLocal() as db:
-            try:
-                market_providers = await vastai_sync.fetch_vastai_providers(limit=25)
-                added = 0
-                updated = 0
-                for pdata in market_providers:
-                    result = await db.execute(
-                        select(Provider).where(Provider.name == pdata["name"])
-                    )
-                    existing = result.scalar_one_or_none()
-                    if existing:
-                        existing.price             = pdata["price"]
-                        existing.reliability_score = pdata["reliability_score"]
-                        existing.cpu_usage         = pdata["cpu_usage"]
-                        existing.memory_usage      = pdata["memory_usage"]
-                        existing.status            = pdata["status"]
-                        updated += 1
-                    else:
-                        db.add(Provider(
-                            name                 = pdata["name"],
-                            gpu_spec             = pdata["gpu_spec"],
-                            price                = pdata["price"],
-                            reliability_score    = pdata["reliability_score"],
-                            supported_tasks      = pdata["supported_tasks"],
-                            latitude             = pdata["latitude"],
-                            longitude            = pdata["longitude"],
-                            cpu_usage            = pdata["cpu_usage"],
-                            memory_usage         = pdata["memory_usage"],
-                            storage_usage        = pdata["storage_usage"],
-                            ping_url             = None,
-                            status               = "online",
-                            consecutive_failures = 0,
-                        ))
-                        added += 1
-                await db.commit()
-                log.info("Vast.ai sync: +%d new, %d updated", added, updated)
-            except Exception as exc:
-                log.exception("Vast.ai sync loop error: %s", exc)
-        await asyncio.sleep(VASTAI_SYNC_INTERVAL)
-
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -595,7 +609,6 @@ async def _seed_providers():
     async with AsyncSessionLocal() as db:
         result = await db.execute(select(Provider))
         if result.scalars().first():
-            # Always ensure LocalNode exists for demo execution
             local_check = await db.execute(
                 select(Provider).where(Provider.name == "LocalNode")
             )
@@ -629,7 +642,6 @@ async def _seed_providers():
                      reliability_score=0.82, ping_url=None,
                      supported_tasks="Data Processing",
                      latitude=28.7041, longitude=77.1025),
-            # LocalNode — points to local provider_agent.py for real execution
             Provider(name="LocalNode",   gpu_spec="Local Machine", price=1.00,
                      reliability_score=0.90,
                      ping_url="http://localhost:9001/health",
@@ -724,7 +736,7 @@ async def provider_heartbeat(
 
 
 # ---------------------------------------------------------------------------
-# Dynamic pricing endpoint — called by provider_agent's pricing loop
+# Dynamic pricing
 # ---------------------------------------------------------------------------
 
 class PriceUpdateSchema(BaseModel):
@@ -747,6 +759,87 @@ async def update_provider_price(
     await db.commit()
     log.info("Provider %s price updated: $%.2f → $%.2f", provider.name, old_price, data.price)
     return {"status": "ok", "old_price": old_price, "new_price": data.price}
+
+
+# ---------------------------------------------------------------------------
+# Vast.ai endpoints
+# ---------------------------------------------------------------------------
+
+@app.post("/vastai/sync")
+async def manual_vastai_sync(db: AsyncSession = Depends(get_db)):
+    market_providers = await vastai_sync.fetch_vastai_providers(limit=25)
+    added = 0
+    updated = 0
+    for pdata in market_providers:
+        result   = await db.execute(select(Provider).where(Provider.name == pdata["name"]))
+        existing = result.scalar_one_or_none()
+        if existing:
+            existing.price             = pdata["price"]
+            existing.reliability_score = pdata["reliability_score"]
+            existing.cpu_usage         = pdata["cpu_usage"]
+            existing.memory_usage      = pdata["memory_usage"]
+            existing.status            = pdata["status"]
+            updated += 1
+        else:
+            db.add(Provider(
+                name                 = pdata["name"],
+                gpu_spec             = pdata["gpu_spec"],
+                price                = pdata["price"],
+                reliability_score    = pdata["reliability_score"],
+                supported_tasks      = pdata["supported_tasks"],
+                latitude             = pdata["latitude"],
+                longitude            = pdata["longitude"],
+                cpu_usage            = pdata["cpu_usage"],
+                memory_usage         = pdata["memory_usage"],
+                storage_usage        = pdata["storage_usage"],
+                ping_url             = None,
+                status               = "online",
+                consecutive_failures = 0,
+            ))
+            added += 1
+    await db.commit()
+    return {"added": added, "updated": updated, "total_fetched": len(market_providers)}
+
+
+@app.get("/vastai/status")
+async def vastai_status(db: AsyncSession = Depends(get_db)):
+    result = await db.execute(
+        select(Provider).where(Provider.name.like("VastAI-%"))
+    )
+    providers = result.scalars().all()
+    return {
+        "count":     len(providers),
+        "providers": [provider_to_dict(p) for p in providers],
+    }
+
+
+# ---------------------------------------------------------------------------
+# Scoring inspection endpoint
+# ---------------------------------------------------------------------------
+
+@app.get("/scoring/preview")
+async def scoring_preview(db: AsyncSession = Depends(get_db)):
+    online = await db.execute(select(Provider).where(Provider.status == "online"))
+    providers = online.scalars().all()
+
+    pending = await db.execute(select(Job).where(Job.status == "pending"))
+    pending_count = len(pending.scalars().all())
+
+    dicts = [provider_to_dict(p) for p in providers]
+    scored = scoring.score_providers(dicts, pending_jobs=pending_count, online_providers=len(dicts))
+
+    return [
+        {
+            "name":            p["name"],
+            "gpu_spec":        p["gpu_spec"],
+            "price":           p["price"],
+            "effective_price": p.get("effective_price"),
+            "demand_factor":   p.get("demand_factor"),
+            "composite_score": p.get("composite_score"),
+            "reliability_score": p["reliability_score"],
+        }
+        for p in scored
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -921,7 +1014,6 @@ async def list_jobs(db: AsyncSession = Depends(get_db)):
             "diagnosis":           j.diagnosis,
             "scheduled_for":       j.scheduled_for.isoformat() if j.scheduled_for else None,
             "created_at":          j.created_at.isoformat() if j.created_at else None,
-
         }
         for j in result.scalars().all()
     ]
@@ -947,55 +1039,7 @@ async def get_job_bids(job_id: int, db: AsyncSession = Depends(get_db)):
     }
 
 
-@app.post("/vastai/sync")
-async def manual_vastai_sync(db: AsyncSession = Depends(get_db)):
-    market_providers = await vastai_sync.fetch_vastai_providers(limit=25)
-    added = 0
-    updated = 0
-    for pdata in market_providers:
-        result   = await db.execute(select(Provider).where(Provider.name == pdata["name"]))
-        existing = result.scalar_one_or_none()
-        if existing:
-            existing.price             = pdata["price"]
-            existing.reliability_score = pdata["reliability_score"]
-            existing.cpu_usage         = pdata["cpu_usage"]
-            existing.memory_usage      = pdata["memory_usage"]
-            existing.status            = pdata["status"]
-            updated += 1
-        else:
-            db.add(Provider(
-                name                 = pdata["name"],
-                gpu_spec             = pdata["gpu_spec"],
-                price                = pdata["price"],
-                reliability_score    = pdata["reliability_score"],
-                supported_tasks      = pdata["supported_tasks"],
-                latitude             = pdata["latitude"],
-                longitude            = pdata["longitude"],
-                cpu_usage            = pdata["cpu_usage"],
-                memory_usage         = pdata["memory_usage"],
-                storage_usage        = pdata["storage_usage"],
-                ping_url             = None,
-                status               = "online",
-                consecutive_failures = 0,
-            ))
-            added += 1
-    await db.commit()
-    return {"added": added, "updated": updated, "total_fetched": len(market_providers)}
-
-
-@app.get("/vastai/status")
-async def vastai_status(db: AsyncSession = Depends(get_db)):
-    result = await db.execute(
-        select(Provider).where(Provider.name.like("VastAI-%"))
-    )
-    providers = result.scalars().all()
-    return {
-        "count":     len(providers),
-        "providers": [provider_to_dict(p) for p in providers],
-    }
-
 @app.get("/", response_class=HTMLResponse)
-
 async def dashboard():
     with open("index.html") as f:
         return f.read()

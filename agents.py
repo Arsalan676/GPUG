@@ -6,10 +6,46 @@ from langchain_groq import ChatGroq
 from langchain_core.messages import HumanMessage
 from langgraph.graph import StateGraph, END
 
+llm = ChatGroq(
+    model="llama-3.1-8b-instant",
+    api_key=os.environ.get("GROQ_API_KEY", ""),
+    temperature=0,
+)
 
-# ---------------------------------------------------------------------------
-# State
-# ---------------------------------------------------------------------------
+def _call_llm(prompt: str) -> dict:
+    for attempt in range(3):
+        try:
+            response = llm.invoke([HumanMessage(content=prompt)])
+            text = response.content.strip()
+            if text.startswith("```"):
+                text = text.split("```")[1]
+                if text.startswith("json"):
+                    text = text[4:]
+            return json.loads(text.strip())
+        except Exception as e:
+            if "429" in str(e) and attempt < 2:
+                import time
+                time.sleep(30)
+                continue
+            raise
+    raise RuntimeError("LLM call failed after 3 attempts")
+
+
+def _slim(providers: list) -> list:
+    """Reduce to top 15 providers with only essential fields to stay within TPM."""
+    top = sorted(providers, key=lambda p: p.get("composite_score", 0), reverse=True)[:15]
+    return [
+        {
+            "id":                p["id"],
+            "name":              p["name"],
+            "gpu_spec":          p["gpu_spec"],
+            "price":             round(float(p.get("effective_price", p.get("price", 1.0))), 4),
+            "reliability_score": round(float(p.get("reliability_score", 0.5)), 3),
+            "composite_score":   round(float(p.get("composite_score", 0.0)), 3),
+        }
+        for p in top
+    ]
+
 
 class BiddingState(TypedDict):
     providers:       List[dict]
@@ -19,30 +55,6 @@ class BiddingState(TypedDict):
     reliability_bid: Optional[dict]
     winner:          Optional[dict]
 
-
-# ---------------------------------------------------------------------------
-# LLM
-# ---------------------------------------------------------------------------
-
-llm = ChatGroq(
-    model="llama-3.3-70b-versatile",
-    api_key=os.environ.get("GROQ_API_KEY", ""),
-    temperature=0,
-)
-
-def _call_llm(prompt: str) -> dict:
-    response = llm.invoke([HumanMessage(content=prompt)])
-    text = response.content.strip()
-    if text.startswith("```"):
-        text = text.split("```")[1]
-        if text.startswith("json"):
-            text = text[4:]
-    return json.loads(text.strip())
-
-
-# ---------------------------------------------------------------------------
-# Phase 2 — Auto task-type detection
-# ---------------------------------------------------------------------------
 
 TASK_TYPES = ["AI Training", "Model Inference", "Data Processing", "General Compute"]
 
@@ -73,10 +85,6 @@ Respond with ONLY valid JSON:
     except Exception:
         return "General Compute"
 
-
-# ---------------------------------------------------------------------------
-# Phase 4 — Failure diagnosis agent
-# ---------------------------------------------------------------------------
 
 def diagnose_failure(error: str, provider_name: str, task_type: str) -> dict:
     prompt = f"""You are the DiagnosisAgent in a P2P GPU compute marketplace.
@@ -110,11 +118,6 @@ Respond with ONLY valid JSON:
         }
 
 
-# ---------------------------------------------------------------------------
-# SellerAgent — evaluates incoming jobs from provider perspective
-# Now also supports auto-scheduling when provider is busy but not overloaded
-# ---------------------------------------------------------------------------
-
 def evaluate_job_as_seller(
     task_type: str,
     script_preview: str,
@@ -122,16 +125,6 @@ def evaluate_job_as_seller(
     provider_stats: dict,
     job_history: list,
 ) -> dict:
-    """
-    Returns:
-        {
-          "accept":        bool,
-          "schedule":      bool,       # True = accept later, not now
-          "wait_minutes":  int | None, # how long to wait if schedule=True
-          "reason":        str,
-          "counter_price": float | None
-        }
-    """
     history_text = ""
     if job_history:
         history_text = f"""
@@ -190,10 +183,6 @@ Respond with ONLY valid JSON:
         }
 
 
-# ---------------------------------------------------------------------------
-# NegotiationAgent
-# ---------------------------------------------------------------------------
-
 def negotiate_price(
     job_budget: Optional[float],
     provider_name: str,
@@ -240,14 +229,11 @@ Respond with ONLY valid JSON:
         }
 
 
-# ---------------------------------------------------------------------------
-# Agent nodes
-# ---------------------------------------------------------------------------
-
 def speed_agent(state: BiddingState) -> BiddingState:
+    slim = _slim(state["providers"])
     prompt = f"""You are the SpeedAgent in a P2P compute marketplace.
 Pick the ONE provider with the best performance/speed profile.
-Providers (JSON): {json.dumps(state["providers"])}
+Providers (JSON): {json.dumps(slim)}
 
 Respond with ONLY valid JSON:
 {{"provider_id": <int>, "reason": "<one sentence>", "score": <float 0-1>}}"""
@@ -255,9 +241,10 @@ Respond with ONLY valid JSON:
 
 
 def cost_agent(state: BiddingState) -> BiddingState:
+    slim = _slim(state["providers"])
     prompt = f"""You are the CostAgent in a P2P compute marketplace.
 Pick the ONE provider with the lowest price for the workload.
-Providers (JSON): {json.dumps(state["providers"])}
+Providers (JSON): {json.dumps(slim)}
 
 Respond with ONLY valid JSON:
 {{"provider_id": <int>, "reason": "<one sentence>", "score": <float 0-1>}}"""
@@ -265,9 +252,10 @@ Respond with ONLY valid JSON:
 
 
 def reliability_agent(state: BiddingState) -> BiddingState:
+    slim = _slim(state["providers"])
     prompt = f"""You are the ReliabilityAgent in a P2P compute marketplace.
 Pick the ONE provider with the highest reliability score.
-Providers (JSON): {json.dumps(state["providers"])}
+Providers (JSON): {json.dumps(slim)}
 
 Respond with ONLY valid JSON:
 {{"provider_id": <int>, "reason": "<one sentence>", "score": <float 0-1>}}"""
@@ -275,6 +263,7 @@ Respond with ONLY valid JSON:
 
 
 def arbiter_node(state: BiddingState) -> BiddingState:
+    slim = _slim(state["providers"])
     bids = {
         "speed":       state.get("speed_bid"),
         "cost":        state.get("cost_bid"),
@@ -291,16 +280,12 @@ Weight reliability higher for providers with recent failures.
 Pick the best provider weighing speed (30%), cost (40%), reliability (30%).
 {history_text}
 Bids: {json.dumps(bids)}
-All providers: {json.dumps(state["providers"])}
+All providers: {json.dumps(slim)}
 
 Respond with ONLY valid JSON:
 {{"provider_id": <int>, "reason": "<one sentence>"}}"""
     return {**state, "winner": _call_llm(prompt)}
 
-
-# ---------------------------------------------------------------------------
-# Graph
-# ---------------------------------------------------------------------------
 
 def build_bidding_graph():
     g = StateGraph(BiddingState)

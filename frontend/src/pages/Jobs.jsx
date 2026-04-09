@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import useJobs from '../hooks/useJobs'
-import { getJobBids, createJob } from '../api'
+import { createJob } from '../api'
 import BidPanel from '../components/BidPanel'
 
 function fmtTime(ts) {
@@ -11,8 +11,10 @@ function fmtTime(ts) {
 
 const STATUS_CLASS = { completed: 'badge-mint', failed: 'badge-red', running: 'badge-blue', pending: 'badge-amber' }
 
+const TASK_TYPES = ['General Compute', 'AI Training', 'Model Inference', 'Data Processing']
+
 function SubmitForm({ onDone }) {
-  const [form, setForm]       = useState({ task_type: 'llm_inference', gpu_count: 1, max_price_per_hour: 1, priority: 'normal', payload: '' })
+  const [form, setForm]       = useState({ task_type: 'General Compute', budget: '', script: '' })
   const [status, setStatus]   = useState(null)
   const [loading, setLoading] = useState(false)
 
@@ -22,8 +24,14 @@ function SubmitForm({ onDone }) {
     e.preventDefault()
     setLoading(true)
     try {
-      const r = await createJob({ ...form, gpu_count: Number(form.gpu_count), max_price_per_hour: Number(form.max_price_per_hour) })
+      const payload = {
+        task_type: form.task_type,
+        script:    form.script || null,
+        budget:    form.budget ? Number(form.budget) : null,
+      }
+      const r = await createJob(payload)
       setStatus({ ok: true, msg: `Job ${r.data.id} submitted!` })
+      setForm({ task_type: 'General Compute', budget: '', script: '' })
       onDone && onDone()
     } catch {
       setStatus({ ok: false, msg: 'Submission failed.' })
@@ -38,30 +46,19 @@ function SubmitForm({ onDone }) {
       <div>
         <label>Task Type</label>
         <select className="input" value={form.task_type} onChange={e => set('task_type', e.target.value)}>
-          {['llm_inference','image_generation','training','fine_tuning','embedding'].map(t => <option key={t} value={t}>{t}</option>)}
-        </select>
-      </div>
-      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 14 }}>
-        <div>
-          <label>GPU Count</label>
-          <input className="input" type="number" min={1} max={16} value={form.gpu_count} onChange={e => set('gpu_count', e.target.value)} />
-        </div>
-        <div>
-          <label>Max $/hr</label>
-          <input className="input" type="number" min={0.1} step={0.1} value={form.max_price_per_hour} onChange={e => set('max_price_per_hour', e.target.value)} />
-        </div>
-      </div>
-      <div>
-        <label>Priority</label>
-        <select className="input" value={form.priority} onChange={e => set('priority', e.target.value)}>
-          <option value="low">Low</option>
-          <option value="normal">Normal</option>
-          <option value="high">High</option>
+          {TASK_TYPES.map(t => <option key={t} value={t}>{t}</option>)}
         </select>
       </div>
       <div>
-        <label>Payload (optional)</label>
-        <textarea className="textarea" placeholder='{"prompt": "…"}' value={form.payload} onChange={e => set('payload', e.target.value)} />
+        <label>Budget ($/hr, optional)</label>
+        <input className="input" type="number" min={0.1} step={0.1} placeholder="e.g. 2.00"
+          value={form.budget} onChange={e => set('budget', e.target.value)} />
+      </div>
+      <div>
+        <label>Script (optional)</label>
+        <textarea className="textarea" rows={5}
+          placeholder="# Python script to run on the GPU provider"
+          value={form.script} onChange={e => set('script', e.target.value)} />
       </div>
       {status && <div className={`alert ${status.ok ? 'alert-success' : 'alert-error'}`}>{status.msg}</div>}
       <button type="submit" className="btn btn-primary" disabled={loading} style={{ width: '100%', justifyContent: 'center' }}>
